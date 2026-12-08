@@ -5,6 +5,9 @@
 
 在 SwarmIO 项目目录执行，脚本不切换目录：
 
+编译应用接入所需的 BaM + SwarmIO 栈，见 [编译说明](../../docs/build-bam-swarmio.zh-CN.md)。
+单 DSA / 双 DSA 共用一份构建，入口为 `build_bam_swarmio.sh`；它不会加载实例或运行 benchmark。
+
 ```bash
 # 只生成计划，不操作 GPU 或内核模块
 bash script/baseline/run_paper_baseline.sh --out results/Baseline-author-plan
@@ -30,6 +33,7 @@ BaM 需要包含故障退出接口，例如服务器使用的 `2a08f65`；本目
 
 | 文件 | 职责 |
 |---|---|
+| `build_bam_swarmio.sh` | 编译 BaM 与公共 DSA 模块，可选安装 SwarmIO，不加载实例 |
 | `run_paper_baseline.sh` / `paper_baseline.py` | 入口、测试矩阵、运行检查、汇总、归档和原配置恢复 |
 | `benchmark.py` / `benchmark_checks.cuh` | 作者 BaM 测试程序的隔离构建、队列校验、故障轮询及结果解析 |
 | `baseline_modules.py` / `module_edits.py` | 原始、DSA2-only、连续均分及加权模块的隔离源码准备和构建 |
