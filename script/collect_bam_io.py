@@ -16,6 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+IO_UNIT_SHIFTS = {512: 9, 4096: 12}
+ACTIVE_IO_UNIT = Path("/proc/swarmio/io_unit_shift")
 sys.path.insert(0, str(ROOT / "script/baseline"))
 from benchmark import benchmark_result, run_benchmark
 
@@ -34,7 +36,8 @@ def parse_args(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--bdf", required=True)
     parser.add_argument("--gpu", type=int, default=0)
-    parser.add_argument("--io-bytes", type=async_bench.numbers, default=[512, 4096])
+    parser.add_argument("--io-bytes", type=int, choices=IO_UNIT_SHIFTS, required=True,
+                        help="collect one size using a matching SwarmIO timing-model I/O unit")
     parser.add_argument("--qps", type=async_bench.positive, default=256)
     parser.add_argument("--queue-depth", type=async_bench.positive, default=512)
     parser.add_argument("--baseline-threads", type=async_bench.numbers, default=[4096, 8192, 16384, 32768, 65536])
@@ -71,15 +74,14 @@ def parse_args(argv=None):
             or args.timeout_seconds > 86400 or max(args.windows) > 4096
             or any(n < 32 or n > 1024 or n % 32 for n in args.layout_block_threads)):
         parser.error("invalid timing, layout, or window configuration")
-    if not set(args.io_bytes) <= {512, 4096}:
-        parser.error("I/O sizes are 512 and 4096")
-    args.ops = {size: getattr(args, f"ops_{size}") for size in args.io_bytes}
-    for size, ops in args.ops.items():
-        slots = getattr(args, f"cache_slots_{size}")
-        if not 4 <= slots <= 65536 or slots % 4:
-            parser.error(f"cache slots for {size} B must be a multiple of four in [4, 65536]")
-        if not 2 <= ops <= 2**30 or any(ops % n for n in args.baseline_threads + args.async_threads):
-            parser.error(f"ops for {size} B must divide evenly across all thread counts and be in [2, 2^30]")
+    size = args.io_bytes
+    ops = getattr(args, f"ops_{size}")
+    args.ops = {size: ops}
+    slots = getattr(args, f"cache_slots_{size}")
+    if not 4 <= slots <= 65536 or slots % 4:
+        parser.error(f"cache slots for {size} B must be a multiple of four in [4, 65536]")
+    if not 2 <= ops <= 2**30 or any(ops % n for n in args.baseline_threads + args.async_threads):
+        parser.error(f"ops for {size} B must divide evenly across all thread counts and be in [2, 2^30]")
     return args
 
 
@@ -89,12 +91,26 @@ def geometry(args, impl, size, threads, window, block=64):
 
 
 def points(args):
-    for size in args.io_bytes:
-        for threads in args.baseline_threads:
-            yield geometry(args, "baseline", size, threads, 1)
-        for window in args.windows:
-            for threads in args.async_threads:
-                yield geometry(args, "async", size, threads, window)
+    for threads in args.baseline_threads:
+        yield geometry(args, "baseline", args.io_bytes, threads, 1)
+    for window in args.windows:
+        for threads in args.async_threads:
+            yield geometry(args, "async", args.io_bytes, threads, window)
+
+
+def check_study_instance(args):
+    params = async_bench.check_bound_instance(args.device, args.bdf)
+    try:
+        shift = ACTIVE_IO_UNIT.read_text().strip()
+        source = str(ACTIVE_IO_UNIT)
+    except FileNotFoundError:
+        shift = params.get("io_unit_shift")
+        source = str(async_bench.PARAMETERS / "io_unit_shift")
+    expected = str(IO_UNIT_SHIFTS[args.io_bytes])
+    if shift != expected:
+        raise ValueError(f"{args.io_bytes} B collection requires io_unit_shift={expected}; "
+                         f"{source} reports {shift if shift is not None else 'unavailable'}")
+    return {**params, "active_io_unit_shift": shift, "io_unit_shift_source": source}
 
 
 def baseline_command(args, point, prefix):
@@ -277,6 +293,7 @@ def provenance(binary, expected_profile, baseline):
 
 def run(args):
     if args.dry_run:
+        print(f"Requires SwarmIO io_unit_shift={IO_UNIT_SHIFTS[args.io_bytes]} for {args.io_bytes} B.")
         for point in points(args):
             cmd = (baseline_command(args, point, None) if point["implementation"] == "baseline"
                    else async_command(args, point, False))
@@ -288,7 +305,7 @@ def run(args):
         raise ValueError("run the collector with sudo to open the existing SwarmIO device")
     args.device = args.device.resolve(strict=True)
     args.out = args.out.resolve()
-    params = async_bench.check_bound_instance(args.device, args.bdf)
+    params = check_study_instance(args)
     build_files = dict(baseline=provenance(args.baseline, False, True),
                        baseline_profile=provenance(args.baseline_profile, True, True),
                        async_binary=provenance(args.async_binary, False, False))
@@ -338,7 +355,7 @@ def run(args):
         if impl == "baseline" and threads > args.baseline_cache_mib * 2**20 // size:
             row.update(status="capacity", reason="baseline DMA pages fewer than application threads")
             return
-        if async_bench.check_bound_instance(args.device, args.bdf) != params:
+        if check_study_instance(args) != params:
             raise RuntimeError("SwarmIO settings changed during collection")
         print(folder.name, flush=True)
         prefix = folder / "profile"
@@ -381,7 +398,7 @@ def run(args):
                     break
             save()
         peaks = save()
-        expected = {(impl, size, w) for size in args.io_bytes for impl in ("baseline", "async")
+        expected = {(impl, args.io_bytes, w) for impl in ("baseline", "async")
                     for w in ([1] if impl == "baseline" else args.windows)}
         if {(p["implementation"], p["io_bytes"], p["window"]) for p in peaks} != expected:
             raise RuntimeError("one or more requested scans had no complete throughput point")

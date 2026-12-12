@@ -4,12 +4,15 @@
 
 ## 构建三个二进制
 
-原版需要一份无插桩的吞吐程序和一份带插桩的分析程序。两份都用历史基线构建函数，将故障检查间隔设为 4096，保留故障退出。异步程序用 `BAM_IO_PROFILE=OFF` 构建，通过运行时参数开启分段采样。服务器上同步两个 BaM 分支的新提交，设置已验证的 `cuda_root` 和 `cccl` 后，从 `~/SwarmIO` 执行：
+原版需要一份无插桩的吞吐程序和一份带插桩的分析程序。两份都用历史基线构建函数，将故障检查间隔设为 4096，保留故障退出。异步程序用 `BAM_IO_PROFILE=OFF` 构建，通过运行时参数开启分段采样。已构建这三份二进制时可直接开始采集。首次构建时，同步两个 BaM 分支的新提交，设置已验证的 `cuda_root` 和 `cccl`，从 `~/SwarmIO` 运行下面的命令。
 
 ~~~bash
 git -C bam switch v2-baseline
 
-CMAKE_ARGS="-DCMAKE_CUDA_COMPILER=$cuda_root/bin/nvcc +-DCUDA_NVCC_EXECUTABLE=$cuda_root/bin/nvcc +-DCUDA_TOOLKIT_ROOT_DIR=$cuda_root -Dcuda_cccl_include=$cccl" +python3 - <<'PY'
+CMAKE_ARGS="-DCMAKE_CUDA_COMPILER=$cuda_root/bin/nvcc \
+-DCUDA_NVCC_EXECUTABLE=$cuda_root/bin/nvcc \
+-DCUDA_TOOLKIT_ROOT_DIR=$cuda_root -Dcuda_cccl_include=$cccl" \
+python3 - <<'PY'
 from pathlib import Path
 import os
 import sys
@@ -25,19 +28,34 @@ for profile in ("off", "on"):
 PY
 
 git -C bam switch v2-async-io
-cmake -S bam -B bam/build-study-async +  -DCMAKE_BUILD_TYPE=Release -DBAM_IO_PROFILE=OFF -Dno_module=ON +  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" +  -DCUDA_NVCC_EXECUTABLE="$cuda_root/bin/nvcc" +  -DCUDA_TOOLKIT_ROOT_DIR="$cuda_root" -Dcuda_cccl_include="$cccl" &&
+cmake -S bam -B bam/build-study-async \
+  -DCMAKE_BUILD_TYPE=Release -DBAM_IO_PROFILE=OFF -Dno_module=ON \
+  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" \
+  -DCUDA_NVCC_EXECUTABLE="$cuda_root/bin/nvcc" \
+  -DCUDA_TOOLKIT_ROOT_DIR="$cuda_root" -Dcuda_cccl_include="$cccl" &&
 cmake --build bam/build-study-async --target async-io-benchmark-module --parallel
 ~~~
 
 ## 采集
 
-在 BaM 的异步分支上运行采集器，使用上一轮确认过的 `$device` 和 `$bdf`。
+在 BaM 的异步分支上运行采集器。每次只测一种粒度，512 B 对应 SwarmIO 时序单元 `io_unit_shift=9`，4 KiB 对应 `io_unit_shift=12`。两次都沿用 **512 B namespace LBA**，4 KiB 主 READ 使用 8 个 LBA。切换实例后确认 `$device` 和 `$bdf`。脚本只读检查当前生效的时序单元，会在粒度不匹配时停止。
 
 ~~~bash
-sudo python3 script/collect_bam_io.py +  --baseline bam/build-study-baseline-off/bin/nvm-block-bench +  --baseline-profile bam/build-study-baseline-on/bin/nvm-block-bench +  --async-binary bam/build-study-async/bin/nvm-async-io-bench +  --device "$device" --bdf "$bdf" --io-bytes 512,4096 +  --qps 256 --queue-depth 512 --windows 8 +  --out "results/bam-io-study-$(date +%Y%m%d-%H%M%S)"
+collect_bam_io() {
+  local bytes="$1"
+  sudo python3 script/collect_bam_io.py \
+    --baseline bam/build-study-baseline-off/bin/nvm-block-bench \
+    --baseline-profile bam/build-study-baseline-on/bin/nvm-block-bench \
+    --async-binary bam/build-study-async/bin/nvm-async-io-bench \
+    --device "$device" --bdf "$bdf" --io-bytes "$bytes" \
+    --qps 256 --queue-depth 512 --windows 8 \
+    --out "results/bam-io-study-$bytes-$(date +%Y%m%d-%H%M%S)"
+}
 ~~~
 
-默认每个吞吐点跑三次，两边应用 block 都是 64 线程。每个粒度先从无插桩结果选实测最高 IOPS 点和第一个达到该值 95% 的点，然后单独采样。异步最高点额外测 128、256 线程/block 的服务布局。这两个布局也会改变应用 block，结果体现整套布局的资源和时间变化。用 `--io-bytes 512` 只收 512 B，用 `--windows 1,8` 加入每线程一条在途请求的异步对照，用 `--dry-run` 查看无插桩命令。
+在 512 B 实例上运行 `collect_bam_io 512`。该轮结束后切换到 4 KiB 实例，更新设备变量，再运行 `collect_bam_io 4096`。
+
+默认每个吞吐点跑三次，两边应用 block 都是 64 线程。每个粒度先从无插桩结果选实测最高 IOPS 点和第一个达到该值 95% 的点，然后单独采样。异步最高点额外测 128、256 线程/block 的服务布局。这两个布局也会改变应用 block，结果体现整套布局的资源和时间变化。用 `--windows 1,8` 加入每线程一条在途请求的异步对照，用 `--dry-run` 查看无插桩命令。
 
 原版每线程串行读固定 LBA，源地址范围为历史基线的 128 MiB。异步版读不重复的页，并由应用线程复制数据。两组在同一粒度下用相同数量的逻辑读，可以对比应用线程需求、物理命令速率和发布等待。逻辑 IOPS 的差异同时受这两种地址、数据消费方式和附加 READ 覆盖率影响。
 
