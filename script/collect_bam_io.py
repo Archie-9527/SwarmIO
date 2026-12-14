@@ -33,7 +33,7 @@ except ModuleNotFoundError as error:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "baseline-profile", "async-binary", "device", "out"):
-        parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--" + name, type=Path, required=name != "baseline-profile")
     parser.add_argument("--bdf", required=True)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--io-bytes", type=int, choices=IO_UNIT_SHIFTS, required=True,
@@ -46,6 +46,10 @@ def parse_args(argv=None):
     parser.add_argument("--layout-block-threads", type=async_bench.numbers, default=[64, 128, 256])
     parser.add_argument("--ops-512", type=async_bench.positive, default=4194304)
     parser.add_argument("--ops-4096", type=async_bench.positive, default=1048576)
+    parser.add_argument("--round-ops-down", action="store_true",
+                        help="round the requested reads down to a multiple of each point's thread count")
+    parser.add_argument("--throughput-only", action="store_true", help="skip all sampled runs")
+    parser.add_argument("--controller-extra-threshold", type=async_bench.positive, default=0)
     parser.add_argument("--repeats", type=async_bench.positive, default=3)
     parser.add_argument("--profile-repeats", type=async_bench.positive, default=1)
     parser.add_argument("--profile-point", choices=("peak", "knee", "both"), default="both")
@@ -61,6 +65,8 @@ def parse_args(argv=None):
                         help="async watchdog timeout")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if not args.throughput_only and not args.baseline_profile:
+        parser.error("--baseline-profile is required unless --throughput-only is set")
     if args.gpu < 0 or not re.fullmatch(r"[\da-fA-F]{4}:[\da-fA-F]{2}:[\da-fA-F]{2}\.[0-7]", args.bdf):
         parser.error("invalid GPU index or PCI BDF")
     args.bdf = args.bdf.lower()
@@ -80,7 +86,12 @@ def parse_args(argv=None):
     slots = getattr(args, f"cache_slots_{size}")
     if not 4 <= slots <= 65536 or slots % 4:
         parser.error(f"cache slots for {size} B must be a multiple of four in [4, 65536]")
-    if not 2 <= ops <= 2**30 or any(ops % n for n in args.baseline_threads + args.async_threads):
+    if args.controller_extra_threshold > 2**32 - 1:
+        parser.error("controller threshold exceeds uint32")
+    counts = args.baseline_threads + args.async_threads
+    if not max(counts) <= ops <= 2**30:
+        parser.error("ops must cover all threads and not exceed 2^30")
+    if not args.round_ops_down and any(ops % n for n in counts):
         parser.error(f"ops for {size} B must divide evenly across all thread counts and be in [2, 2^30]")
     return args
 
@@ -139,6 +150,7 @@ def async_command(args, point, profile):
         block_threads=point["block_threads"], window=point["window"],
         cache_slots=getattr(args, f"cache_slots_{size}"), cache_ways=4, request_slots=65536,
         sq_mode="dedicated", sq_batch=args.sq_batch, sq_wait_us=args.sq_wait_us,
+        controller_extra_threshold=args.controller_extra_threshold,
         extra_batch=args.extra_batch, extra_wait_us=args.extra_wait_us, timeout_seconds=args.timeout_seconds,
         sq_publish_profile=False, sq_publish_breakdown=profile,
         stage_profile_stride=args.profile_stride if profile else None)
@@ -265,7 +277,8 @@ def summarize(args, runs):
     for impl, size, window in sorted({(r["implementation"], r["io_bytes"], r["window"]) for r in summary}):
         rows = [r for r in summary if (r["implementation"], r["io_bytes"], r["window"]) == (impl, size, window)]
         top, knee, threshold = async_bench.pick_peak(rows, 0.95)
-        peaks.append(dict(implementation=impl, io_bytes=size, qps=args.qps, queue_depth=args.queue_depth,
+        _, knee99, _ = async_bench.pick_peak(rows, 0.99)
+        peaks.append(dict(first_99pct_threads=knee99["threads"], implementation=impl, io_bytes=size, qps=args.qps, queue_depth=args.queue_depth,
                           window=window, peak_threads=top["threads"], peak_iops=top["median_logical_iops"],
                           first_95pct_threads=knee["threads"], target_95pct_iops=threshold,
                           max_measured_threads=max(r["threads"] for r in rows),
@@ -298,6 +311,8 @@ def run(args):
             cmd = (baseline_command(args, point, None) if point["implementation"] == "baseline"
                    else async_command(args, point, False))
             print(f"{args.repeats}x {shlex.join(cmd)}")
+        if args.throughput_only:
+            return
         print(f"Stage runs select {args.profile_point} from successful uninstrumented points.")
         return
 
@@ -307,13 +322,18 @@ def run(args):
     args.out = args.out.resolve()
     params = check_study_instance(args)
     build_files = dict(baseline=provenance(args.baseline, False, True),
-                       baseline_profile=provenance(args.baseline_profile, True, True),
                        async_binary=provenance(args.async_binary, False, False))
-    if build_files["baseline"]["build"]["bam_revision"] != build_files["baseline_profile"]["build"]["bam_revision"]:
-        raise ValueError("baseline throughput and profile binaries must come from the same BaM commit")
+    checks = []
+    if not args.throughput_only:
+        build_files["baseline_profile"] = provenance(args.baseline_profile, True, True)
+        if build_files["baseline"]["build"]["bam_revision"] != build_files["baseline_profile"]["build"]["bam_revision"]:
+            raise ValueError("baseline throughput and profile binaries must come from the same BaM commit")
+        checks.extend([("baseline_profile", "--io_profile_sq_lock"), ("async_binary", "--stage-profile-stride")])
     for key, info in build_files.items():
         setattr(args, key, Path(info["binary"]))
-    for key, flag in (("baseline_profile", "--io_profile_sq_lock"), ("async_binary", "--stage-profile-stride")):
+    if args.controller_extra_threshold:
+        checks.append(("async_binary", "--controller-extra-threshold"))
+    for key, flag in checks:
         help_run = subprocess.run([str(getattr(args, key)), "--help"], capture_output=True, text=True, check=False)
         if flag.lstrip("-") not in help_run.stdout + help_run.stderr:
             raise ValueError(f"{getattr(args, key)}: missing {flag}, rebuild the instrumented revision")
@@ -346,10 +366,11 @@ def run(args):
         impl, size, threads, window, block = (point[k] for k in
             ("implementation", "io_bytes", "threads", "window", "block_threads"))
         phase = "profile" if profile else "throughput"
+        ops = args.ops[size] // threads * threads
         folder = args.out / "raw" / f"{phase}-{impl}-{size}-t{threads}-w{window}-b{block}-r{repeat}"
         folder.mkdir(parents=True)
         log = folder / "benchmark.log"
-        row = dict(point, phase=phase, repeat=repeat, logical_ops=args.ops[size],
+        row = dict(point, phase=phase, repeat=repeat, logical_ops=ops,
                    log=str(log.relative_to(args.out)), status="failed")
         runs.append(row)
         if impl == "baseline" and threads > args.baseline_cache_mib * 2**20 // size:
@@ -372,17 +393,26 @@ def run(args):
             raise RuntimeError(f"benchmark exited with {code}, see {log}")
         context = dict(point, repeat=repeat, log=row["log"])
         if impl == "baseline":
-            elapsed, logical, extra = benchmark_result(log, "author", args.qps, args.queue_depth, args.ops[size])
+            elapsed, logical, extra = benchmark_result(log, "author", args.qps, args.queue_depth, ops)
             row.update(kernel_us=elapsed, logical_iops=logical, extra_reads=extra,
-                       physical_iops=(args.ops[size] + extra) * 1e6 / elapsed)
+                       physical_iops=(ops + extra) * 1e6 / elapsed)
             if profile:
                 trial_stages, trial_locks = baseline_profile(prefix, context)
                 stages.extend(trial_stages)
                 locks.extend(trial_locks)
         else:
-            report = async_bench.rows_from_log(contents, size, args.qps, args.queue_depth, threads, args.ops[size],
+            report = async_bench.rows_from_log(contents, size, args.qps, args.queue_depth, threads, ops,
                                               1 << (args.ops[size] - 1).bit_length(), args.extra_batch,
-                                              args.extra_wait_us, sq_publish_breakdown=profile)
+                                              args.extra_wait_us, sq_publish_breakdown=profile,
+                                              controller_extra_threshold=args.controller_extra_threshold)
+            match = re.search(r"^completed=.*? app_queries=(\d+)", contents, re.M)
+            if not match:
+                raise ValueError("missing app_queries")
+            queries = int(match[1])
+            # Cold throughput has exactly one terminal query per accepted handle.
+            if queries < ops:
+                raise ValueError("fewer application queries than completed cold reads")
+            row.update(busy_per_read=report["busy"] / ops, pending_per_read=(queries - ops) / ops)
             row.update(report)
             if profile:
                 trial_stages, trial_resources = async_profile(contents, report, context)
@@ -402,6 +432,9 @@ def run(args):
                     for w in ([1] if impl == "baseline" else args.windows)}
         if {(p["implementation"], p["io_bytes"], p["window"]) for p in peaks} != expected:
             raise RuntimeError("one or more requested scans had no complete throughput point")
+        if args.throughput_only:
+            print(f"Results in {args.out}")
+            return
         for peak in peaks:
             impl, size, window = (peak[k] for k in ("implementation", "io_bytes", "window"))
             thread_counts = []
