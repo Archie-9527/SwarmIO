@@ -25,6 +25,84 @@ class StabilityTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
+    def test_admin_reset_reused_addresses(self):
+        stubs = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdlib.h>
+typedef unsigned int u32;
+#define PAGE_SIZE 4096
+#define PAGE_SHIFT 12
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define kzalloc(n,g) calloc(1,n)
+#define kcalloc(n,s,g) calloc(n,s)
+#define kfree free
+#define pfn_to_page(n) (n)
+#define page_address(n) ((void *)(unsigned long)(n))
+#define atomic_read(p) (*(p))
+#define atomic_set(p,v) (*(p)=(v))
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define smp_mb() ((void)0)
+#define smp_wmb() ((void)0)
+#define SWARMIO_ERROR(...) ((void)0)
+#define SWARMIO_INFO(...) ((void)0)
+#define swarmio_quiesce_io(v) 0
+#define swarmio_resume_io(v) ((void)0)
+#define swarmio_io_fault(v,r) abort()
+#define vdev_delete_sq(s) abort()
+#define vdev_delete_cq(c) abort()
+#define vdev_signal_irq(n) ((void)0)
+struct nvme_command { char bytes[64]; };
+struct nvme_completion { char bytes[16]; };
+struct __nvme_bar { u32 aqa,asq,acq,cc; };
+struct nvme_ctrl_regs {
+    u32 u_aqa,u_asq,u_acq,u_cc;
+    struct {u32 asqs,acqs;} aqa;
+    struct {u32 rdy,cfs,shst;} csts;
+};
+struct nvme_admin_queue {
+    unsigned cq_head,phase,sq_depth,cq_depth;
+    struct nvme_command **nvme_sq;
+    struct nvme_completion **nvme_cq;
+};
+struct swarmio_dispatcher { int id; struct {int start,end;} qids; };
+static struct {
+    struct __nvme_bar *old_bar;
+    struct nvme_ctrl_regs *bar;
+    struct nvme_admin_queue *admin_q;
+    struct swarmio_dispatcher *dispatchers;
+    struct nvme_submission_queue **sqes;
+    struct nvme_completion_queue **cqes;
+    unsigned num_sq,num_cq,num_service_units_initialized;
+    int io_error,fault_drain_attempted,dbs[2],old_dbs[2];
+} dev, *vdev=&dev;
+static int calls;
+static void vdev_proc_admin_sq_entry(int slot) { assert(slot==0); ++calls; }
+"""
+        exercise = r"""
+int main(void) {
+    struct __nvme_bar old={1,4096,8192,0};
+    struct nvme_ctrl_regs bar={1,4096,8192,0,{63,255}};
+    struct swarmio_dispatcher d={0};
+    dev.bar=&bar; dev.old_bar=&old;
+    for (int i=0;i<3;++i) {
+        bar.u_cc=1;
+        assert(swarmio_proc_bars(&d) && bar.csts.rdy);
+        assert(!dev.dbs[0] && !dev.old_dbs[0] && !dev.dbs[1] && !dev.old_dbs[1]);
+        dev.dbs[0]=1;
+        assert(swarmio_proc_admin_queues(&d) && calls==i+1);
+        dev.dbs[0]=dev.old_dbs[0]=4;
+        dev.dbs[1]=dev.old_dbs[1]=4;
+        bar.u_cc=0;
+        assert(swarmio_proc_bars(&d) && !bar.csts.rdy && !dev.admin_q);
+    }
+}
+"""
+        self.run_c_check('\n'.join((stubs, source_function('src/dispatcher.c', 'swarmio_proc_bars'),
+                                    source_function('src/dispatcher.c', 'swarmio_proc_admin_queues'),
+                                    exercise)))
+
+    @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
     def test_batch_reads_sqes_and_checks_each_nsid_before_dispatch(self):
         stubs = r"""
 #include <assert.h>

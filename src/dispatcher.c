@@ -348,6 +348,12 @@ bool swarmio_proc_bars(struct swarmio_dispatcher *dispatcher)
 							    PAGE_SHIFT) +
 						i);
 				}
+				/* A reset can reuse AQA, ASQ and ACQ unchanged.
+				 * Start both rings at zero before advertising RDY.
+				 */
+				vdev->dbs[0] = vdev->old_dbs[0] = 0;
+				vdev->dbs[1] = vdev->old_dbs[1] = 0;
+				smp_wmb();
 				WRITE_ONCE(vdev->admin_q, queue);
 				vdev->fault_drain_attempted = false;
 				atomic_set(&vdev->io_error, 0);
