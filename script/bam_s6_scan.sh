@@ -19,6 +19,14 @@ common=(--device "$device" --bdf "$bdf" --io-bytes 512 --qps 256 --sq-batch 1 --
         --extra-batch 64 --extra-wait-us 512)
 scan=(python3 script/collect_bam_io.py "${common[@]}" --baseline "$base" --async-binary "$async"
       --queue-depth 512 --throughput-only --round-ops-down --ops-512 4194304 --controller-extra-threshold 1024)
+# A second sudo would replace the original SUDO_UID used by Git for ownership checks.
+run_privileged() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
 run_job() {
     local name=$1
     shift
@@ -27,7 +35,7 @@ run_job() {
         "$@" --out "$out/$name" --dry-run
         return
     fi
-    sudo python3 - "$device" "$bdf" <<'PY'
+    run_privileged python3 - "$device" "$bdf" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, "script")
@@ -42,7 +50,7 @@ if n <= 0 or delay != 100*n:
 print(f"512 B, schedulers={n}, read_sched_delay={delay}, read_min_delay={minimum}")
 PY
     if [[ $phase == verify ]]; then return; fi
-    sudo "$@" --out "$out/$name"
+    run_privileged "$@" --out "$out/$name"
 }
 case "$phase" in
 verify)
@@ -54,6 +62,7 @@ verify)
     help=$("$async" --help 2>&1 || true)
     grep -- 'controller-extra-threshold' <<<"$help"
     git -C bam log -1 --oneline
+    run_privileged git -C bam rev-parse HEAD
     run_job verify
     ;;
 check|coarse)
