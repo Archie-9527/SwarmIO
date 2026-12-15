@@ -20,6 +20,8 @@ BOOT=P('/proc/sys/kernel/random/boot_id')
 def require(value,msg):
     if not value:raise RuntimeError(msg)
 
+TIMING_BY_TARGET = {10: "800 49200", 20: "400 49600"}
+
 def config(a):
     st=a.device.stat()
     require((P('/sys/class/misc/libnvm0/dev')).read_text().strip()==f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}','device mismatch')
@@ -29,7 +31,7 @@ def config(a):
     for k,v in dict(num_service_units=4*a.dsa,num_workers_per_service_unit=1,prepare_unload=0,
                     dma_batch_size=32,dsa_wq_sizes='2,30',num_dma_descs_per_worker=30).items():
         require(cfg.get(k)==str(v),f'Expected {k}={v}, got {cfg.get(k)}')
-    for k,v in [('read_times','800 49200'),('num_sched_insts','8'),('io_unit_shift','9')]:
+    for k,v in [('read_times', TIMING_BY_TARGET[a.target_miops]),('num_sched_insts','8'),('io_unit_shift','9')]:
         actual=(P('/proc/swarmio')/k).read_text().strip()
         require(actual==v,f'Expected {k}: {v}; got {actual}')
         cfg['active_'+k]=actual
@@ -66,6 +68,7 @@ def run(a):
     opts=c.parse_args(['--device',str(a.device),'--bdf',VDEV.name,'--io-bytes','512','--baseline',str(B),
         '--baseline-profile',str(D),'--async-binary',str(A),'--out',str(a.out),'--round-ops-down',
         '--extra-batch','64','--extra-wait-us','512','--profile-stride',str(a.stride)])
+    print(f'{a.dsa} DSA, target {a.target_miops} MIOPS, read_times={TIMING_BY_TARGET[a.target_miops]} ns')
     points=grid(a)
     print(len(points),'initial points x',a.repeats,'repeats + warmup/refinement/diagnostics')
     if not a.run:
@@ -188,6 +191,8 @@ if __name__=='__main__':
     p.add_argument('--run',action='store_true')
     p.add_argument('--smoke',action='store_true')
     p.add_argument('--dsa',type=int,choices=[1,2],default=1)
+    p.add_argument('--target-miops', type=int, choices=TIMING_BY_TARGET, default=10,
+                   help='validate the target of the loaded instance (default: 10)')
     p.add_argument('--step',type=int,choices=[64,128,256],default=256)
     p.add_argument('--base-max',type=int,default=65536)
     p.add_argument('--async-max',type=int,default=32768)

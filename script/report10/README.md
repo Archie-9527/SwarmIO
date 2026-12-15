@@ -19,15 +19,16 @@ python3 script/report10/test_study.py
 
 ## 采集
 
-单 DSA 对照历史结果用 --dsa 1，双 DSA 用 --dsa 2，分开目录。请事先加载并绑定好 /dev/libnvm0，BDF 0001:10:00.0，GPU 0，512 B LBA，模型 512 B，8 个调度实例，read_times 为 800 49200，名义 10 MIOPS、50 µs。每 DSA 4 SU，1 worker/SU，DMA batch 32，WQ 2,30，每 worker 30 descriptors。检查 /proc/swarmio/{read_times,num_sched_insts,io_unit_shift}。不要将 20 MIOPS 的结果合入 10 MIOPS。
+单 DSA 对照历史结果用 --dsa 1，双 DSA 用 --dsa 2，分开目录。请事先加载并绑定好 /dev/libnvm0，BDF 0001:10:00.0，GPU 0，512 B LBA，模型 512 B，8 个调度实例，50 µs。默认 --target-miops 10 要求 read_times 为 800 49200。--target-miops 20 要求 read_times 为 400 49600。每 DSA 4 SU，1 worker/SU，DMA batch 32，WQ 2,30，每 worker 30 descriptors。检查 /proc/swarmio/{read_times,num_sched_insts,io_unit_shift}。不要将 20 MIOPS 的结果合入 10 MIOPS。
 
 ```bash
 cd ~/SwarmIO
 dsa=1
-out=results/report10-dsa$dsa
-python3 script/report10/study.py --dsa "$dsa" --out "$out"
-sudo python3 script/report10/study.py --dsa "$dsa" --smoke --out "$out-smoke" --run
-sudo python3 script/report10/study.py --dsa "$dsa" --out "$out" --run
+target=10 # 双 DSA 20 MIOPS 实验改为 dsa=2 和 target=20
+out=results/report-dsa${dsa}-${target}miops
+python3 script/report10/study.py --dsa "$dsa" --target-miops "$target" --out "$out"
+sudo python3 script/report10/study.py --dsa "$dsa" --target-miops "$target" --smoke --out "$out-smoke" --run
+sudo python3 script/report10/study.py --dsa "$dsa" --target-miops "$target" --out "$out" --run
 ```
 
 首行 study 命令只展示计划。小试仅验证执行与解析，不能用于汇报。正式采集务必等小试成功后再开始。建议在 tmux 内运行，默认约 1500 次进程启动加加密扫描，耗时随机器而变。中断时用一次 Ctrl-C 等待 GPU 排空，不要 kill -9。出现设备错误时先检查 dmesg 和实例健康。相同启动周期、相同二进制和参数下，原命令重跑自动跳过有 result.json 的轮次，未完成目录保留。新实验换输出目录。

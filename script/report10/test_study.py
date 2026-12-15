@@ -40,7 +40,7 @@ class Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out=P(d)/'out'
             (P(d)/'versions.json').write_text('{}')
-            a=s.argparse.Namespace(out=out,device=P('/dev/libnvm0'),run=True,smoke=True,stride=512,repeats=1,profiles=1,step=256)
+            a=s.argparse.Namespace(out=out,device=P('/dev/libnvm0'),run=True,smoke=True,dsa=2,target_miops=20,stride=512,repeats=1,profiles=1,step=256)
             f=P(sys.executable)
             with patch.multiple(s,B=f,A=f,D=f,WORK=P(d),BOOT=P(__file__),config=lambda a:{},health=lambda:'simulated'),patch.object(os,'geteuid',return_value=0),patch.object(s.benchmark,'run_benchmark',side_effect=fake) as launcher:
                 s.run(a)
