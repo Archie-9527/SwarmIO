@@ -20,6 +20,9 @@ def instrument(root):
     s=replace(s,'uint64_t* publish_ns;', 'uint64_t* publish_ns;\n    uint64_t* publish_end;')
     s=replace(s,'view->publish_ns[index] = timestamp;', '''view->publish_ns[index] = timestamp;
             view->publish_end[index] = timing.after_ns;''')
+    # A timed publication is needed even when full MMIO tracing is disabled.
+    # Only the optional per-batch trace depends on the sq_mmio allocation.
+    s=replace(s,'if (timing.before_ns != 0)', 'if (view->sq_mmio && timing.before_ns != 0)')
     p.write_text(s)
 
     p=root/'include/page_cache.h'
@@ -81,10 +84,15 @@ def instrument(root):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--stage-only',action='store_true')
+    parser.add_argument('--profile-only',action='store_true',help='Rebuild only the report instrumentation')
     args=parser.parse_args()
     WORK.mkdir(exist_ok=True)
     meta={}
-    for kind in ('baseline','profile','async'):
+    if args.profile_only and not args.stage_only:
+        meta=json.loads((WORK/'versions.json').read_text())
+        if not all(meta.get(k,'').startswith(v) for k,v in REVS.items()):
+            raise ValueError('Run a full build to match the pinned revisions')
+    for kind in (('profile',) if args.profile_only else ('baseline','profile','async')):
         rev=REVS['async' if kind=='async' else 'baseline']
         src=WORK/('src-'+kind)
         dest=WORK/kind
@@ -103,6 +111,7 @@ def main():
             if kind=='profile': instrument(src)
         print('Prepared',kind,commit,flush=True)
         if args.stage_only: continue
+        if kind=='profile': (src/'benchmarks/block/main.cu').touch()
         cuda=Path(os.getenv('CUDA_ROOT','/usr/local/cuda-13.2'))
         cccl=os.getenv('CCCL',str(cuda/'include/cccl'))
         arch=os.getenv('CUDA_ARCH','120')
