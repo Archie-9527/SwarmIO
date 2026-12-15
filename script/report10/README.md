@@ -61,3 +61,12 @@ sudo python3 script/report10/study.py --dsa 2 --target-miops 20 \
 ```
 
 用 `curve.csv` 画吞吐曲线，`stages.csv` 画阶段占比，`cq_and_sq.csv` 查扫 CQ 次数，`controls.csv` 查插桩扰动。十个点支持展示已测曲线和最高点，最小饱和线程数需要更细的边界采样。
+
+## 八个相同线程点的吞吐对照
+
+```bash
+sudo python3 script/report10/study.py --dsa 2 --target-miops 20 \
+  --paired --out results/report-dual-20-paired --run
+```
+
+在 1024、2048、4096、6144、8192、18432、27136、32768 线程下，原版 BaM 和异步 window=8 各跑三次，共 48 次。每对相邻执行，交替安排先后顺序。comparison.csv 给出两个实现各自的逻辑 MIOPS 中位数与实测范围，以及异步相对原版的变化百分比。

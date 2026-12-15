@@ -43,8 +43,11 @@ COMPACT_THREADS = {
     'async': (1024, 2048, 4096, 6144, 27136),
 }
 COMPACT_PROFILE_THREADS = 32768
+PAIRED_THREADS = (1024, 2048, 4096, 6144, 8192, 18432, 27136, 32768)
 
 def grid(a):
+    if a.paired:
+        return [(kind, threads) for threads in PAIRED_THREADS for kind in ("baseline", "async")]
     if a.compact:
         return [(kind, threads) for kind, counts in COMPACT_THREADS.items() for threads in counts]
     if a.smoke: return [('baseline',8192),('async',4096)]
@@ -78,25 +81,29 @@ def run(a):
         '--extra-batch','64','--extra-wait-us','512','--profile-stride',str(a.stride)])
     print(f'{a.dsa} DSA, target {a.target_miops} MIOPS, read_times={TIMING_BY_TARGET[a.target_miops]} ns')
     points=grid(a)
-    if a.compact:
+    if a.paired:
+        print(f"{len(PAIRED_THREADS)} thread counts × 2 implementations × {a.repeats} repeats")
+    elif a.compact:
         print(f'{len(points)} points × {a.repeats} repeats + {a.profiles} reference/profile pairs '
               f'at {COMPACT_PROFILE_THREADS} threads')
     else:
         print(len(points),'initial points x',a.repeats,'repeats + warmup/refinement/diagnostics')
     if not a.run:
-        if a.compact:
+        if a.paired or a.compact:
             for kind, threads in points:
                 print(shlex.join(command(opts, kind, threads, a.out)))
+        if a.compact:
             for kind in ('baseline', 'profile'):
                 print(shlex.join(command(opts, kind, COMPACT_PROFILE_THREADS, a.out)))
-        else:
+        elif not a.paired:
             for kind in ('baseline','async','profile','direct'):print(shlex.join(command(opts,kind,32768,a.out)))
         return
     require(os.geteuid()==0,'Use sudo for --run')
-    require(all(os.access(p,os.X_OK) for p in [B,D,A]),'Build first')
+    binaries = (B, A) if a.paired else (B, D, A)
+    require(all(os.access(p,os.X_OK) for p in binaries),'Build first')
     cfg=config(a)
     manifest=dict(config=cfg,options=vars(a)|{'out':str(a.out),'device':str(a.device)},
-         commits=json.loads((WORK/'versions.json').read_text()),sha256={p.parent.parent.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [B,D,A]},
+         commits=json.loads((WORK/'versions.json').read_text()),sha256={p.parent.parent.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in binaries},
          kernel=os.uname().release,boot=BOOT.read_text().strip(),
          runner=hashlib.sha256(P(__file__).read_bytes()).hexdigest())
     out=a.out
@@ -157,6 +164,33 @@ def run(a):
             snapshot('end round')
             save(out/'curve.csv',curve(rows))
     snapshot('start')
+    if a.paired:
+        for repeat in range(1, a.repeats + 1):
+            threads = list(PAIRED_THREADS)
+            random.Random(200 + repeat).shuffle(threads)
+            for count in threads:
+                # Keep same-thread runs adjacent and reverse order between repeats.
+                order = ("baseline", "async") if (PAIRED_THREADS.index(count) + repeat) % 2 else ("async", "baseline")
+                for kind in order:
+                    trial("scan", kind, count, repeat)
+            snapshot(f"paired round {repeat}")
+            save(out/"curve.csv", curve(rows))
+        points_by_key = {(p["impl"], p["threads"]): p for p in curve(rows)}
+        comparison = []
+        for count in PAIRED_THREADS:
+            base = points_by_key.get(("baseline", count))
+            async_point = points_by_key.get(("async", count))
+            result = {"threads": count, "async_window": 8, "async_service_lanes": 512}
+            for kind, point in (("baseline", base), ("async", async_point)):
+                if point:
+                    result.update({f"{kind}_{key}": point[key] for key in
+                                   ("repeats", "median_miops", "min_miops", "max_miops")})
+            if base and async_point:
+                result["async_change_pct"] = 100 * (async_point["median_miops"] / base["median_miops"] - 1)
+            comparison.append(result)
+        save(out/"comparison.csv", comparison)
+        print("Done:", out)
+        return
     if a.compact:
         scan(points)
         for i in range(1, a.profiles + 1):
@@ -224,6 +258,8 @@ if __name__=='__main__':
     p.add_argument('--run',action='store_true')
     modes = p.add_mutually_exclusive_group()
     modes.add_argument('--smoke', action='store_true')
+    modes.add_argument('--paired', action='store_true',
+                       help='measure original BaM and async window=8 at eight shared thread counts')
     modes.add_argument('--compact', action='store_true',
                        help='five throughput points per implementation plus baseline stage profiling')
     p.add_argument('--dsa',type=int,choices=[1,2],default=1)
