@@ -50,3 +50,14 @@ sudo python3 script/report10/study.py --dsa "$dsa" --target-miops "$target" --ou
 - scope=sq 的顺序为 get_cid、construct_sqe、before_ticket（含探针准备）、get_ticket、wait_slot（含采样判定）、copy_sqe、setup_and_ready（复制外的准备及就绪时间戳开销）、wait_predecessors（前序 SQE 补齐）、wait_publisher（连续前缀就绪到发门铃）、db_issue（MMIO 指令区间）。ready 时间戳在 release 标记之前，wait_publisher 含标记、等同伴、争锁、扫描等，不能当成纯锁等待。db_issue 不是设备接收延迟。批次内多请求共享一次 doorbell，不能将每请求时间相加解释为硬件总开销。
 - lock_paths.csv 提供抢锁成功、同伴立即推进、轮询后推进的线程及采样 SQE 统计，含附加 READ。cq_and_sq.csv 的 peer_no_lock 均值表示采样主读中未获得锁的比例，sq_tail_lock_attempts/failures/waits 分别是尝试、失败和等待轮数。controls.csv 的 sq-control 在异步 T95、峰值和 32768 上交替测 direct 与 async（dedicated），两者固定 window=8。direct 路径仍有 CQ 补发，服务线程与驻留开销也有差别。对照支持评估独立 SQ warp 的收益，不能预设其必然获益。
 - 原版每线程读固定随机 LBA、128 MiB 范围，异步使用不重复页并复制到 dst。两者体现当前程序的线程需求；不要将差值全部归因于 CQ 或 SQ。该轮校验计数和资源回收，未做逐字节数据验证。
+
+## 20 MIOPS 双 DSA 汇报精简版
+
+选点来自双 DSA 首轮扫描。原版测 1024、4096、8192、18432、32768，异步测 1024、2048、4096、6144、27136。两条曲线共 10 个吞吐配置。默认每点三轮，在原版 32768 线程另跑三组无插桩与插桩对照，共启动 36 次 benchmark。保留主读全过程和 SQ 发布阶段的耗时占比及 CQ 扫描次数。插桩结果按 `trial=pooled` 取数。
+
+```bash
+sudo python3 script/report10/study.py --dsa 2 --target-miops 20 \
+  --compact --out results/report-dual-20-compact --run
+```
+
+用 `curve.csv` 画吞吐曲线，`stages.csv` 画阶段占比，`cq_and_sq.csv` 查扫 CQ 次数，`controls.csv` 查插桩扰动。十个点支持展示已测曲线和最高点，最小饱和线程数需要更细的边界采样。

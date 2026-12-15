@@ -38,7 +38,15 @@ def config(a):
     require(int((PARAMS/'memmap_size').read_text())>= (4<<30)+N*512+4096,'namespace too small')
     return cfg
 
+COMPACT_THREADS = {
+    'baseline': (1024, 4096, 8192, 18432, 32768),
+    'async': (1024, 2048, 4096, 6144, 27136),
+}
+COMPACT_PROFILE_THREADS = 32768
+
 def grid(a):
+    if a.compact:
+        return [(kind, threads) for kind, counts in COMPACT_THREADS.items() for threads in counts]
     if a.smoke: return [('baseline',8192),('async',4096)]
     def series(end,step):
         return sorted(set(range(step,end+1,step))|{64,512,1024,2048,4096,8192,16384,32768,end})
@@ -70,9 +78,19 @@ def run(a):
         '--extra-batch','64','--extra-wait-us','512','--profile-stride',str(a.stride)])
     print(f'{a.dsa} DSA, target {a.target_miops} MIOPS, read_times={TIMING_BY_TARGET[a.target_miops]} ns')
     points=grid(a)
-    print(len(points),'initial points x',a.repeats,'repeats + warmup/refinement/diagnostics')
+    if a.compact:
+        print(f'{len(points)} points × {a.repeats} repeats + {a.profiles} reference/profile pairs '
+              f'at {COMPACT_PROFILE_THREADS} threads')
+    else:
+        print(len(points),'initial points x',a.repeats,'repeats + warmup/refinement/diagnostics')
     if not a.run:
-        for kind in ('baseline','async','profile','direct'):print(shlex.join(command(opts,kind,32768,a.out)))
+        if a.compact:
+            for kind, threads in points:
+                print(shlex.join(command(opts, kind, threads, a.out)))
+            for kind in ('baseline', 'profile'):
+                print(shlex.join(command(opts, kind, COMPACT_PROFILE_THREADS, a.out)))
+        else:
+            for kind in ('baseline','async','profile','direct'):print(shlex.join(command(opts,kind,32768,a.out)))
         return
     require(os.geteuid()==0,'Use sudo for --run')
     require(all(os.access(p,os.X_OK) for p in [B,D,A]),'Build first')
@@ -139,6 +157,21 @@ def run(a):
             snapshot('end round')
             save(out/'curve.csv',curve(rows))
     snapshot('start')
+    if a.compact:
+        scan(points)
+        for i in range(1, a.profiles + 1):
+            trial('reference', 'baseline', COMPACT_PROFILE_THREADS, i)
+            trial('profile', 'profile', COMPACT_PROFILE_THREADS, i)
+            ref, profiled = rows[-2:]
+            profiled['profile_overhead_pct'] = 100 * (1 - profiled['logical_iops'] / ref['logical_iops'])
+        snapshot('finish')
+        sampled = [r for r in rows if r['phase'] == 'profile']
+        save(out/'controls.csv', [dict(phase='profile', impl='profile', threads=COMPACT_PROFILE_THREADS,
+            n=len(sampled), median_miops=statistics.median(r['logical_iops'] for r in sampled)/1e6,
+            median_overhead_pct=statistics.median(r['profile_overhead_pct'] for r in sampled))])
+        report(out, rows)
+        print('Done:', out)
+        return
     for k in ['baseline','async']:trial('warmup',k,32768,0)
     scan(points)
     if not a.smoke and a.step>64:
@@ -189,7 +222,10 @@ if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--out',type=P,required=True)
     p.add_argument('--run',action='store_true')
-    p.add_argument('--smoke',action='store_true')
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--smoke', action='store_true')
+    modes.add_argument('--compact', action='store_true',
+                       help='five throughput points per implementation plus baseline stage profiling')
     p.add_argument('--dsa',type=int,choices=[1,2],default=1)
     p.add_argument('--target-miops', type=int, choices=TIMING_BY_TARGET, default=10,
                    help='validate the target of the loaded instance (default: 10)')
