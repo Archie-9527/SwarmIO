@@ -302,6 +302,15 @@ int main() {
             self.assertEqual((bam / 'benchmarks/block/main.cu').read_text(), source)
             self.assertEqual((bam / 'include/nvm_parallel_queue.h').read_text(), queue)
 
+    def test_fault_queue_accepts_current_header_and_rejects_ambiguous_masks(self):
+        current = 'if (q->controller_status && (++spins & 4095) == 0) {'
+        self.assertEqual(benchmark.fault_queue_source(current), current)
+        legacy = current.replace('4095', '255')
+        self.assertEqual(benchmark.fault_queue_source(legacy), current)
+        for invalid in (legacy + current, current * 2, current.replace('4095', '511')):
+            with self.assertRaisesRegex(RuntimeError, '故障轮询源码不匹配'):
+                benchmark.fault_queue_source(invalid)
+
     def test_incompatible_bam_sources_fail_before_build(self):
         with self.assertRaisesRegex(RuntimeError, '故障退出路径'):
             compare_source('int main(int argc, char** argv) {}')

@@ -62,10 +62,12 @@ def author_source(source):
 
 
 def fault_queue_source(source):
-    before = '(++spins & 255) == 0'
-    if source.count(before) != 1:
+    """Keep current headers intact and normalize older 256-spin checkouts."""
+    legacy = '(++spins & 255) == 0'
+    current = '(++spins & 4095) == 0'
+    if source.count(legacy) + source.count(current) != 1:
         raise RuntimeError('BaM 故障轮询源码不匹配，需要含故障退出路径的版本')
-    return source.replace(before, '(++spins & 4095) == 0', 1)
+    return source.replace(legacy, current, 1)
 
 
 def build_benchmark():
