@@ -66,7 +66,10 @@ struct nvme_admin_queue {
     struct nvme_completion **nvme_cq;
 };
 struct swarmio_dispatcher { int id; struct {int start,end;} qids; };
+static int resets;
+#define rftl_reset(ptr) (++resets)
 static struct {
+    struct {void *ftl;} ns[1];
     struct __nvme_bar *old_bar;
     struct nvme_ctrl_regs *bar;
     struct nvme_admin_queue *admin_q;
@@ -84,7 +87,7 @@ int main(void) {
     struct __nvme_bar old={1,4096,8192,0};
     struct nvme_ctrl_regs bar={1,4096,8192,0,{63,255}};
     struct swarmio_dispatcher d={0};
-    dev.bar=&bar; dev.old_bar=&old;
+    dev.bar=&bar; dev.old_bar=&old; dev.ns[0].ftl=&dev;
     for (int i=0;i<3;++i) {
         bar.u_cc=1;
         assert(swarmio_proc_bars(&d) && bar.csts.rdy);
@@ -95,6 +98,7 @@ int main(void) {
         dev.dbs[1]=dev.old_dbs[1]=4;
         bar.u_cc=0;
         assert(swarmio_proc_bars(&d) && !bar.csts.rdy && !dev.admin_q);
+        assert(resets == i+1);
     }
 }
 """
@@ -124,14 +128,16 @@ typedef uint32_t u32;
 struct nvme_command { struct { u32 nsid; } common; };
 struct swarmio_dispatcher;
 struct swarmio_nvme_ns {
+    void *ftl;
     void (*sched_nvme_cmd_aggregated)(struct swarmio_nvme_ns *,
         struct nvme_command *, unsigned long long, unsigned long long *,
-        int, struct swarmio_dispatcher *);
+        uint16_t *, int, struct swarmio_dispatcher *);
 };
 struct nvme_submission_queue {
     int fetched_pos, queue_size;
     struct nvme_command *cmd_buffer, *source, *mapped;
     unsigned long long *nsecs_targets;
+    uint16_t *statuses;
 };
 struct nvme_vdev {
     unsigned int num_ns;
@@ -139,7 +145,7 @@ struct nvme_vdev {
     struct nvme_submission_queue *sqes[2];
 };
 static struct nvme_vdev *vdev;
-static int io_error, scheduled, dispatched, mmio_reads;
+static int io_error, scheduled, dispatched, mmio_reads, blocked;
 static void swarmio_io_fault(struct nvme_vdev *dev, int error) { io_error = error; }
 static void memcpy_fromio(void *dst, const void *src, size_t bytes)
 {
@@ -153,14 +159,23 @@ static struct nvme_command *__sq_entry_at(struct nvme_submission_queue *sq, int 
 static bool __dispatch_sq_entry(int qid, int slot, size_t *size,
                                struct swarmio_dispatcher *disp)
 {
+    if (blocked)
+        return false;
     ++dispatched;
     return true;
 }
 static void schedule_batch(struct swarmio_nvme_ns *ns, struct nvme_command *cmds,
                            unsigned long long now, unsigned long long *targets,
-                           int count, struct swarmio_dispatcher *disp)
+                           uint16_t *statuses, int count, struct swarmio_dispatcher *disp)
 {
     assert(ns == vdev->ns);
+    if (ns->ftl) {
+        assert(statuses);
+        for (int i = 0; i < count; i++) {
+            statuses[i] = cmds[i].common.nsid == 1 ? 0 : 11;
+            targets[i] = now + scheduled + i;
+        }
+    }
     scheduled += count;
 }
 """
@@ -193,6 +208,22 @@ int main(void)
     assert(swarmio_dispatch_sq(1, 2, 0, NULL) == 2);
     assert(io_error == 0 && sq.fetched_pos == 2 && scheduled == 2 && dispatched == 2);
     assert(mmio_reads == 1);
+
+    uint16_t statuses[4] = {0};
+    ns.ftl = &dev;
+    sq.statuses = statuses;
+    device_source[2].common.nsid = 0;
+    device_source[3].common.nsid = 1;
+    blocked = 1;
+    assert(swarmio_dispatch_sq(1, 0, 2, NULL) == 2);
+    assert(sq.fetched_pos == 0 && scheduled == 4 && dispatched == 2);
+    assert(statuses[2] == 11 && statuses[3] == 0 && targets[2] == 3);
+    blocked = 0;
+    assert(swarmio_dispatch_sq(1, 0, 2, NULL) == 0);
+    assert(scheduled == 4 && dispatched == 4 && mmio_reads == 2);
+    statuses[0] = 11;
+    assert(swarmio_dispatch_sq(1, 1, 0, NULL) == 1);
+    assert(statuses[0] == 0 && scheduled == 5 && dispatched == 5);
 }
 """
         functions = ('swarmio_validate_sqe_nsid', 'swarmio_copy_sqes', 'swarmio_dispatch_sq')

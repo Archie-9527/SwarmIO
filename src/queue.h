@@ -37,6 +37,7 @@ struct nvme_submission_queue {
 	defined(CONFIG_SWARMIO_PROFILE_REQ)
 	unsigned long long *nsecs_starts;
 #endif
+	u16 *statuses; /**< read_ftl 预约时生成的 NVMe 状态，不含 phase。 */
 	unsigned long long *nsecs_targets; /**< 按 SQ 槽保存的最早完成时间，单位为纳秒。 */
 #endif
 

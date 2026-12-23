@@ -11,6 +11,7 @@ usage()     {
     echo ""
     echo "Options:"
     echo "  -i, --input-config FILE        Read options from config file"
+    echo "  --model-type NAME              simple (default) or read_ftl, overrides config"
     echo "  -L, --target-latency NUM       Target latency in nsec (default: 25000)"
     echo "  -T, --target-miops NUM         Target MIOPS (default: 2.5)"
     echo "  -l, --block-size NUM           I/O block size (default: 4096)"
@@ -37,7 +38,7 @@ usage()     {
 }
 
 OPTIONS="i:L:T:l:m:uh"
-LONGOPTS="input-config:,target-latency:,target-miops:,unload,prepare-unload,\
+LONGOPTS="input-config:,model-type:,target-latency:,target-miops:,unload,prepare-unload,\
 memmap-start:,memmap-size:,num-service-units:,num-workers-per-service-unit:,cpus:,use-disp-dma,use-worker-dma,\
 dsa-num-devs:,dsa-num-grps-per-dev:,dsa-num-wqs-per-grp:,dsa-num-engs-per-grp:,\
 dsa-wq-sizes:,dsa-wq-priorities:,dma-batch-size:,num-dma-descs-per-worker:,help,\
@@ -47,6 +48,9 @@ PARSED_ARGS=$(getopt -o $OPTIONS --long "$LONGOPTS" --name "$0" -- "$@")
 if [[ $? -ne 0 ]]; then exit 1; fi
 eval set -- "$PARSED_ARGS"
 
+model_type=simple
+model_override=
+ftl_args=()
 target_latency=25000
 target_miops=2.5
 memmap_start=132G
@@ -80,7 +84,7 @@ parse_config() {
 
     echo "--> Loading config from $config_file"
 
-    while IFS='=' read -r k v; do
+    while IFS='=' read -r k v || [[ -n $k ]]; do
         [[ -z "$k" || "$k" =~ ^# ]] && continue
         k=$(echo "$k" | xargs); v=$(echo "$v" | xargs)
 
@@ -91,6 +95,12 @@ parse_config() {
 
         if $section_match; then
             case "$k" in
+                model_type)           model_type="$v" ;;
+                mapping_policy|preload|valid_bytes|num_channels|luns_per_channel|planes_per_lun|\
+                blocks_per_plane|flash_pages_per_block|logical_page_bytes|flash_page_bytes|\
+                nand_read_ns|controller_and_mapping_ns|channel_bytes_per_sec|pcie_bytes_per_sec|\
+                enable_page_coalescing|enable_page_buffer|enable_inflight_merge)
+                    ftl_args+=("$k=$v") ;;
                 target_latency)       target_latency="$v" ;;
                 target_miops)         target_miops="$v" ;;
                 block_size)           block_size="$v" ;;
@@ -118,6 +128,7 @@ parse_config() {
 
 while true; do
     case "$1" in
+        --model-type)             model_override="$2"; shift 2 ;;
         -i|--input-config)        parse_config "$2"; shift 2 ;;
         -L|--target-latency)      target_latency="$2"; shift 2 ;;
         -l|--block-size)          block_size="$2"; shift 2 ;;
@@ -168,16 +179,34 @@ if (( prepare_unload )); then
     exit 0
 fi
 
-if (( num_sched_insts <= 0 || (num_sched_insts & (num_sched_insts - 1)) != 0 )); then
-    echo "Error: num-sched-insts ($num_sched_insts) must be a power of 2." >&2
+model_type="${model_override:-$model_type}"
+case "$model_type" in
+    read_ftl)
+        model_args=(model_type=read_ftl "${ftl_args[@]}")
+        ;;
+    simple|simple_timing_model)
+        if (( num_sched_insts <= 0 || (num_sched_insts & (num_sched_insts - 1)) != 0 )); then
+            echo "Error: num-sched-insts ($num_sched_insts) must be a power of 2." >&2
+            exit 1
+        fi
+
+        read_sched_delay=$(awk "BEGIN {printf \"%d\", ((1000 / $target_miops * $num_sched_insts))}")
+        write_sched_delay=$read_sched_delay
+        read_min_delay=$(awk "BEGIN {printf \"%d\", $target_latency - $read_sched_delay}")
+        write_min_delay=$read_min_delay
+        io_unit_shift=$(echo "l($block_size)/l(2)" | bc -l | xargs printf "%.0f")
+
+        model_args=(model_type=simple num_sched_insts="$num_sched_insts" io_unit_shift="$io_unit_shift"
+                    read_min_delay="$read_min_delay" write_min_delay="$write_min_delay"
+                    read_sched_delay="$read_sched_delay" write_sched_delay="$write_sched_delay")
+        ;;
+    *) echo "Unknown model_type: $model_type" >&2; exit 1 ;;
+esac
+
+if [[ -d /sys/module/swarmio ]]; then
+    echo "SwarmIO is already loaded. Drain I/O and unload it before changing the model or configuration." >&2
     exit 1
 fi
-
-read_sched_delay=$(awk "BEGIN {printf \"%d\", ((1000 / $target_miops * $num_sched_insts))}")
-write_sched_delay=$read_sched_delay
-read_min_delay=$(awk "BEGIN {printf \"%d\", $target_latency - $read_sched_delay}")
-write_min_delay=$read_min_delay
-io_unit_shift=$(echo "l($block_size)/l(2)" | bc -l | xargs printf "%.0f")
 
 if ! modinfo swarmio > /dev/null 2>&1; then
     echo "Error: swarmio module is not registered in kernel. Make install first."
@@ -189,12 +218,7 @@ set -x
 sudo modprobe swarmio \
     memmap_start="$memmap_start" \
     memmap_size="$memmap_size" \
-    num_sched_insts="$num_sched_insts" \
-	io_unit_shift="$io_unit_shift" \
-    read_min_delay="$read_min_delay" \
-    write_min_delay="$write_min_delay" \
-    read_sched_delay="$read_sched_delay" \
-    write_sched_delay="$write_sched_delay" \
+    "${model_args[@]}" \
     num_service_units="$num_service_units" \
     num_workers_per_service_unit="$num_workers_per_service_unit" \
     cpus="$cpus" \

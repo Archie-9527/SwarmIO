@@ -19,6 +19,7 @@
 #include "dispatcher.h"
 #include "nvmev/nvme_vdev.h"
 #include "proc.h"
+#include "ftl/read_ftl.h"
 #include "worker.h"
 
 static int __proc_file_read(struct seq_file *m, void *data)
@@ -26,7 +27,9 @@ static int __proc_file_read(struct seq_file *m, void *data)
 	const char *filename = m->private;
 	struct swarmio_cfg *cfg = &vdev->config;
 
-	if (strcmp(filename, "read_times") == 0) {
+	if (!strcmp(filename, "read_ftl")) {
+		read_ftl_show(m, vdev->ns[0].ftl);
+	} else if (strcmp(filename, "read_times") == 0) {
 		seq_printf(m, "%u %u\n", cfg->read_sched_delay,
 			   cfg->read_min_delay);
 	} else if (strcmp(filename, "write_times") == 0) {
@@ -135,6 +138,9 @@ static ssize_t __proc_file_write(struct file *file, const char __user *buf,
 	struct swarmio_cfg *cfg = &vdev->config;
 	size_t num_copied;
 
+	if (vdev->ns[0].ftl && strcmp(filename, "stat"))
+		return -EROFS;
+
 	num_copied = copy_from_user(input, buf, min(len, sizeof(input)));
 
 	if (!strcmp(filename, "read_times")) {
@@ -231,6 +237,18 @@ int swarmio_proc_init(struct nvme_vdev *vdev)
 	if (!vdev->proc_root)
 		return -ENOMEM;
 
+	if (vdev->ns[0].ftl) {
+		vdev->proc_read_ftl = proc_create("read_ftl", 0444, vdev->proc_root,
+						  &proc_file_fops);
+		vdev->proc_stat = proc_create("stat", 0664, vdev->proc_root,
+					      &proc_file_fops);
+		if (!vdev->proc_read_ftl || !vdev->proc_stat) {
+			swarmio_proc_exit(vdev);
+			return -ENOMEM;
+		}
+		return 0;
+	}
+
 	vdev->proc_read_times = proc_create("read_times", 0664, vdev->proc_root,
 					    &proc_file_fops);
 	vdev->proc_write_times = proc_create("write_times", 0664,
@@ -255,6 +273,10 @@ int swarmio_proc_init(struct nvme_vdev *vdev)
 /// @brief 移除虚拟设备创建的 procfs 入口。
 void swarmio_proc_exit(struct nvme_vdev *vdev)
 {
+	if (vdev->proc_read_ftl) {
+		proc_remove(vdev->proc_read_ftl);
+		vdev->proc_read_ftl = NULL;
+	}
 	if (vdev->proc_read_times) {
 		remove_proc_entry("read_times", vdev->proc_root);
 		vdev->proc_read_times = NULL;

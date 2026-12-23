@@ -221,6 +221,7 @@ struct sched_inst_stat_t {
 
 /// @brief 时序模型的单命令输入和输出。
 struct nvme_sched_info {
+	struct swarmio_dispatcher *dispatcher;
 	struct nvme_command *cmd;
 	uint64_t nsecs_start; /**< 时序计算采用的请求起点，单位为纳秒。 */
 	uint32_t status;
@@ -229,6 +230,7 @@ struct nvme_sched_info {
 
 /// @brief 虚拟 namespace 的后备地址范围与时序计算入口。
 struct swarmio_nvme_ns {
+	struct read_ftl *ftl;
 	uint32_t id;
 	uint32_t csi;
 	uint64_t size;
@@ -244,13 +246,13 @@ struct swarmio_nvme_ns {
 		struct swarmio_nvme_ns *ns, struct nvme_command *cmds,
 		unsigned long long nsecs_start,
 		unsigned long long *nsecs_starts,
-		unsigned long long *nsecs_targets, int num_reqs,
+		unsigned long long *nsecs_targets, u16 *statuses, int num_reqs,
 		struct swarmio_dispatcher *dispatcher);
 #else
 	void (*sched_nvme_cmd_aggregated)(
 		struct swarmio_nvme_ns *ns, struct nvme_command *cmds,
 		unsigned long long nsecs_start,
-		unsigned long long *nsecs_targets, int num_reqs,
+		unsigned long long *nsecs_targets, u16 *statuses, int num_reqs,
 		struct swarmio_dispatcher *dispatcher);
 #endif
 #endif

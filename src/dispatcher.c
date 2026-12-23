@@ -16,6 +16,7 @@
 #include "common.h"
 #include "committer.h"
 #include "dispatcher.h"
+#include "ftl/read_ftl.h"
 #include "nvmev/admin.h"
 #include "nvmev/nvme_vdev.h"
 #include "nvmev/pci.h"
@@ -372,6 +373,9 @@ bool swarmio_proc_bars(struct swarmio_dispatcher *dispatcher)
 					bar->csts.cfs = 1;
 					goto record_cc;
 				}
+
+				if (vdev->ns[0].ftl)
+					rftl_reset(vdev->ns[0].ftl);
 
 				for (qid = 1; qid <= vdev->num_sq; qid++) {
 					struct nvme_submission_queue *sq =
@@ -739,13 +743,15 @@ int swarmio_dispatcher_init(struct nvme_vdev *vdev)
 #endif
 		dispatcher->cpu_id = cpumask_nth(j, vdev->config.cpu_mask);
 
-		dispatcher->timing_workspace =
-			kzalloc(vdev->config.num_sched_insts * 2 *
-					sizeof(unsigned long long),
-				GFP_KERNEL);
-		if (!dispatcher->timing_workspace) {
-			ret = -ENOMEM;
-			goto err;
+		if (!vdev->ns[0].ftl) {
+			dispatcher->timing_workspace =
+				kzalloc(vdev->config.num_sched_insts * 2 *
+						sizeof(unsigned long long),
+					GFP_KERNEL);
+			if (!dispatcher->timing_workspace) {
+				ret = -ENOMEM;
+				goto err;
+			}
 		}
 		dispatcher->workers =
 			kzalloc(sizeof(struct swarmio_worker *) *
@@ -973,11 +979,15 @@ static bool __dispatch_sq_entry(int sqid, int sq_entry, size_t *io_size,
 	swarmio_trace_sqe(sqid, sq_entry, cmd);
 #endif
 #ifndef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
-	if (unlikely(!swarmio_validate_sqe_nsid(sqid, sq_entry, cmd)))
-		return false;
-	nsid = le32_to_cpu(cmd->common.nsid) - 1;
-	ns = &vdev->ns[nsid];
+	ns = &vdev->ns[0];
+	if (!ns->ftl) {
+		if (unlikely(!swarmio_validate_sqe_nsid(sqid, sq_entry, cmd)))
+			return false;
+		nsid = le32_to_cpu(cmd->common.nsid) - 1;
+		ns = &vdev->ns[nsid];
+	}
 	sched_info = (struct nvme_sched_info){
+		.dispatcher = dispatcher,
 		.cmd = cmd,
 		.status = NVME_SC_SUCCESS,
 		.nsecs_target = nsecs_start,
@@ -1005,8 +1015,10 @@ static bool __dispatch_sq_entry(int sqid, int sq_entry, size_t *io_size,
 #endif
 #ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
 	w->nsecs_target = sq->nsecs_targets[sq_entry];
+	w->cqe.status = sq->statuses ? cpu_to_le16(sq->statuses[sq_entry] << 1) : 0;
 #else
 	w->nsecs_target = sched_info.nsecs_target;
+	w->cqe.status = cpu_to_le16(sched_info.status << 1);
 #endif
 	w->is_internal = false;
 	w->is_issued = false;
@@ -1095,7 +1107,7 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 {
 	struct nvme_submission_queue *sq = vdev->sqes[sqid];
 #if defined(CONFIG_SWARMIO_DISP_COALESCE_SQE)
-	int num_fetch = new_db - sq->fetched_pos;
+	int num_fetch;
 #endif
 	int num_proc;
 	int seq;
@@ -1106,6 +1118,7 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 		return old_db;
 
 #ifdef CONFIG_SWARMIO_DISP_COALESCE_SQE
+	num_fetch = new_db - sq->fetched_pos;
 	if (num_fetch < 0)
 		num_fetch = sq->queue_size - sq->fetched_pos;
 
@@ -1159,29 +1172,27 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 			unsigned long long now;
 			int i;
 
-			/* 每条命令都必须有效，worker 会使用各自的 NSID。 */
-			for (i = 0; i < num_fetch; i++) {
-				int slot = sq->fetched_pos + i;
+			/* read_ftl reports per-command errors without indexing by an invalid NSID. */
+			ns = &vdev->ns[0];
+			if (!ns->ftl) {
+				for (i = 0; i < num_fetch; i++) {
+					int slot = sq->fetched_pos + i;
 
-				if (unlikely(!swarmio_validate_sqe_nsid(sqid, slot,
-								      &batch_cmds[i])))
-					return old_db;
+					if (unlikely(!swarmio_validate_sqe_nsid(sqid, slot,
+									      &batch_cmds[i])))
+						return old_db;
+				}
+				ns = &vdev->ns[le32_to_cpu(batch_cmds[0].common.nsid) - 1];
 			}
-			ns = &vdev->ns[le32_to_cpu(batch_cmds[0].common.nsid) - 1];
 			now = ktime_get_ns();
-
+			ns->sched_nvme_cmd_aggregated(
+				ns, batch_cmds, now,
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
-			ns->sched_nvme_cmd_aggregated(
-				ns, batch_cmds, now,
 				&sq->nsecs_starts[sq->fetched_pos],
-				&sq->nsecs_targets[sq->fetched_pos], num_fetch,
-				dispatcher);
-#else
-			ns->sched_nvme_cmd_aggregated(
-				ns, batch_cmds, now,
-				&sq->nsecs_targets[sq->fetched_pos], num_fetch,
-				dispatcher);
 #endif
+				&sq->nsecs_targets[sq->fetched_pos],
+				sq->statuses ? &sq->statuses[sq->fetched_pos] : NULL,
+				num_fetch, dispatcher);
 		}
 #endif
 		sq->fetched_pos =

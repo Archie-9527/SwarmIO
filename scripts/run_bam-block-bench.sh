@@ -39,10 +39,38 @@ while true; do
 done
 
 # Environment overrides change workload geometry, not the author's GPU kernel.
+valid_bytes=
+if [[ -r /proc/swarmio/read_ftl ]]; then
+    info=$(head -n 1 /proc/swarmio/read_ftl)
+    [[ $info =~ valid_bytes=([0-9]+) ]] || exit 1
+    valid_bytes=${BASH_REMATCH[1]}
+    [[ $info =~ max_io_bytes=([0-9]+) ]] || exit 1
+    max_io=${BASH_REMATCH[1]}
+    if (( page_size < 512 || page_size % 512 || page_size > max_io )); then
+        echo "Invalid read_ftl block size ($page_size), MDTS=$max_io" >&2
+        exit 1
+    fi
+fi
 cache_size_bytes=$(numfmt --from=iec "${BAM_CACHE_SIZE:-32G}")
 num_pages=$((cache_size_bytes / page_size))
 data_size_bytes=$(numfmt --from=iec "${BAM_DATA_SIZE:-112G}")
 num_blocks=$((data_size_bytes / page_size))
+if [[ -n ${valid_bytes:-} ]]; then
+    if (( num_pages < num_threads )); then
+        echo "BAM_CACHE_SIZE must cover at least one page per thread." >&2
+        exit 1
+    fi
+    # The random kernel chooses a sector, the sequential kernel uses tid * nlb.
+    if [[ ${BAM_RANDOM:-true} == false || ${BAM_RANDOM:-true} == 0 ]]; then
+        required=$((num_threads * page_size))
+    else
+        required=$((num_blocks * page_size + page_size - 512))
+    fi
+    if (( num_blocks < 1 || required > valid_bytes )); then
+        echo "BaM needs $required bytes, read_ftl valid_bytes=$valid_bytes. Check BAM_DATA_SIZE and block size." >&2
+        exit 1
+    fi
+fi
 
 set -x
 

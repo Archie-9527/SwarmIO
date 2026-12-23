@@ -17,6 +17,7 @@
 #include "pci.h"
 #include "worker.h"
 #include "simple_timing_model.h"
+#include "ftl/read_ftl.h"
 
 struct nvme_vdev *nvme_vdev = NULL; /**< 当前模块唯一的虚拟控制器实例。 */
 extern struct nvme_vdev *vdev __attribute__((alias("nvme_vdev")));
@@ -29,44 +30,17 @@ static int vdev_storage_init(struct nvme_vdev *vdev)
 		     vdev->config.storage_start + vdev->config.storage_size,
 		     BYTE_TO_MB(vdev->config.storage_size));
 
-	vdev->sched_inst_stat = kzalloc(sizeof(*vdev->sched_inst_stat) *
-						vdev->config.num_sched_insts,
-					GFP_KERNEL);
-	if (!vdev->sched_inst_stat)
-		return -ENOMEM;
-
-#ifndef CONFIG_SWARMIO_ATOMIC_CAS_TIMING_UPDATE
-	spin_lock_init(&vdev->sched_inst_stat_lock);
-#endif
-
 	vdev->storage_mapped = memremap(vdev->config.storage_start,
 					vdev->config.storage_size, MEMREMAP_WB);
 	if (!vdev->storage_mapped) {
 		SWARMIO_ERROR("Failed to map storage memory.\n");
-		kfree(vdev->sched_inst_stat);
-		vdev->sched_inst_stat = NULL;
 		return -ENOMEM;
 	}
-
-	if (swarmio_proc_init(vdev))
-		goto err_proc;
-
 	return 0;
-
-err_proc:
-	SWARMIO_ERROR("Failed to create proc entries.\n");
-	swarmio_proc_exit(vdev);
-	memunmap(vdev->storage_mapped);
-	vdev->storage_mapped = NULL;
-	kfree(vdev->sched_inst_stat);
-	vdev->sched_inst_stat = NULL;
-	return -ENOMEM;
 }
 
 static void vdev_storage_exit(struct nvme_vdev *vdev)
 {
-	swarmio_proc_exit(vdev);
-
 	if (vdev->storage_mapped)
 		memunmap(vdev->storage_mapped);
 	vdev->storage_mapped = NULL;
@@ -75,21 +49,37 @@ static void vdev_storage_exit(struct nvme_vdev *vdev)
 	vdev->sched_inst_stat = NULL;
 }
 
-/// @brief 在当前后备区上建立 namespace，并绑定简化时序模型。
-static int vdev_namespace_init(struct nvme_vdev *vdev)
+/// @brief 在当前后备区上建立 namespace，并绑定选定的时序模型。
+static int vdev_namespace_init(struct nvme_vdev *vdev, bool use_ftl)
 {
-	const int num_ns = 1;
 	struct swarmio_nvme_ns *ns;
+	int ret;
 
-	ns = kmalloc(sizeof(*ns) * num_ns, GFP_KERNEL);
+	ns = kzalloc(sizeof(*ns), GFP_KERNEL);
 	if (!ns)
 		return -ENOMEM;
 
-	simple_init_namespace(&ns[0], 0, vdev->config.storage_size,
-			      vdev->storage_mapped);
+	if (use_ftl) {
+		ret = read_ftl_init_namespace(ns, vdev);
+		if (ret) {
+			kfree(ns);
+			return ret;
+		}
+	} else {
+		vdev->sched_inst_stat = kcalloc(vdev->config.num_sched_insts,
+						 sizeof(*vdev->sched_inst_stat), GFP_KERNEL);
+		if (!vdev->sched_inst_stat) {
+			kfree(ns);
+			return -ENOMEM;
+		}
+#ifndef CONFIG_SWARMIO_ATOMIC_CAS_TIMING_UPDATE
+		spin_lock_init(&vdev->sched_inst_stat_lock);
+#endif
+		simple_init_namespace(ns, 0, vdev->config.storage_size, vdev->storage_mapped);
+	}
 
 	vdev->ns = ns;
-	vdev->num_ns = num_ns;
+	vdev->num_ns = 1;
 	vdev->mdts = MDTS;
 	return 0;
 }
@@ -101,7 +91,10 @@ static void vdev_namespace_exit(struct nvme_vdev *vdev)
 	if (!ns)
 		return;
 
-	simple_remove_namespace(&ns[0]);
+	if (ns->ftl)
+		read_ftl_remove_namespace(ns);
+	else
+		simple_remove_namespace(ns);
 
 	kfree(ns);
 	vdev->ns = NULL;
@@ -115,6 +108,7 @@ static void vdev_namespace_exit(struct nvme_vdev *vdev)
 int vdev_init(struct swarmio_cfg *config)
 {
 	struct nvme_vdev *vdev;
+	bool use_ftl;
 	int ret;
 
 	if (!config)
@@ -140,11 +134,19 @@ int vdev_init(struct swarmio_cfg *config)
 	vdev->config = *config;
 	nvme_vdev = vdev;
 
+	ret = read_ftl_configure(&vdev->config, &use_ftl);
+	if (ret)
+		goto err;
+
 	ret = vdev_storage_init(vdev);
 	if (ret)
 		goto err;
 
-	ret = vdev_namespace_init(vdev);
+	ret = vdev_namespace_init(vdev, use_ftl);
+	if (ret)
+		goto err;
+
+	ret = swarmio_proc_init(vdev);
 	if (ret)
 		goto err;
 
@@ -183,6 +185,7 @@ void vdev_exit(struct nvme_vdev *vdev)
 
 	vdev_stop_pci(vdev);
 
+	swarmio_proc_exit(vdev);
 	vdev_namespace_exit(vdev);
 	vdev_storage_exit(vdev);
 

@@ -98,6 +98,9 @@ for num_service_units in "${num_service_units_list[@]}"; do
     for num_gpu_threads in "${num_gpu_threads_list[@]}"; do
         OUTFILE="${OUTDIR}/bam_l${block_size}_q${num_queues}_j${num_gpu_threads}_${type}_n${num_service_units}.log"
 
+        if [[ -r /proc/swarmio/read_ftl ]]; then
+            cat /proc/swarmio/read_ftl > "$OUTFILE.ftl.before"
+        fi
         echo " Running bam-block-bench with N=$num_service_units, J=$num_gpu_threads"
 
         # assuming swarmio is running on node 2,3
@@ -108,6 +111,9 @@ for num_service_units in "${num_service_units_list[@]}"; do
 
         sync && sleep 0.5
         
+        if [[ -r /proc/swarmio/read_ftl ]]; then
+            cat /proc/swarmio/read_ftl > "$OUTFILE.ftl.after"
+        fi
         proc_stats=$(
             cat /proc/swarmio/stat | tail -n 1 |
             awk '

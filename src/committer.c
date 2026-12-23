@@ -75,7 +75,7 @@ static bool __fill_cq_result(struct swarmio_commit_desc *desc)
 
 	/* write cqe */
 	cqe_src->sq_head = sq->sq_head;
-	cqe_src->status = (u16)cq->phase & 0x1;
+	cqe_src->status |= cpu_to_le16(cq->phase & 1);
 	memcpy((u32 *)cqe_dst + 2, (u32 *)cqe_src + 2, sizeof(u32) * 2);
 	if (unlikely(READ_ONCE(trace_first_io)) &&
 	    !test_and_set_bit(cqid, vdev->trace_cqe))

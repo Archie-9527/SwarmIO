@@ -166,6 +166,7 @@ void simple_sched_nvme_cmd_aggregated(struct swarmio_nvme_ns *ns,
 				      unsigned long long *nsecs_starts,
 #endif
 				      unsigned long long *nsecs_targets,
+				      u16 *statuses,
 				      int num_reqs,
 				      struct swarmio_dispatcher *dispatcher)
 {

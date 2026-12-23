@@ -29,7 +29,7 @@ CONFIG_SWARMIO_COMMIT ?= n
 
 obj-m   := swarmio.o
 swarmio-objs := src/main.o nvmev/nvme_vdev.o src/proc.o nvmev/pci.o nvmev/admin.o src/dispatcher.o \
-			  src/worker.o src/simple_timing_model.o
+			  src/worker.o src/simple_timing_model.o src/ftl/model.o src/ftl/read_ftl.o
 ccflags-y += -Wno-unused-variable -Wno-unused-function
 ccflags-y += -I$(src) -I$(src)/src
 

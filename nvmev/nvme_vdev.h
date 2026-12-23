@@ -77,6 +77,7 @@ struct nvme_vdev {
 	struct proc_dir_entry *proc_num_sched_insts;
 	struct proc_dir_entry *proc_io_unit_shift;
 	struct proc_dir_entry *proc_stat;
+	struct proc_dir_entry *proc_read_ftl;
 
 	struct sched_inst_stat_t *sched_inst_stat; /**< 各调度实例的共享可用时间。 */
 #ifndef CONFIG_SWARMIO_ATOMIC_CAS_TIMING_UPDATE

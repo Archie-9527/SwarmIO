@@ -131,7 +131,7 @@ static bool __fill_cq_result(struct swarmio_io_work *w)
 
 	/* write cqe */
 	cqe_src->sq_head = sq->sq_head;
-	cqe_src->status = (u16)phase & 0x1;
+	cqe_src->status |= cpu_to_le16(phase & 1);
 	memcpy((u32 *)cqe_dst + 2, (u32 *)cqe_src + 2, sizeof(u32) * 2);
 	if (unlikely(READ_ONCE(trace_first_io)) &&
 	    !test_bit(cqid, vdev->trace_cqe) &&
@@ -503,7 +503,13 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 		/* issue i/o */
 		if (!w->is_issued) {
 			w->is_issued = true;
-			if (!w->is_internal) {
+			if (!w->is_internal && unlikely(w->cqe.status ||
+						       w->cmd.common.opcode == nvme_cmd_flush)) {
+#ifdef CONFIG_SWARMIO_PROFILE_REQ
+				w->nsecs_issued = ktime_get_ns();
+#endif
+				__swarmio_mark_copied(w);
+			} else if (!w->is_internal) {
 #if defined(CONFIG_SWARMIO_DMA_WORKER) && !defined(CONFIG_SWARMIO_WORKER_SKIP_IO)
 				if (worker_using_dma) {
 					int ret;
@@ -590,6 +596,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 			} else {
 				commit_desc->is_internal = false;
 				commit_desc->cqe.sq_id = w->cqe.sq_id;
+				commit_desc->cqe.status = w->cqe.status;
 				commit_desc->cqe.command_id =
 					w->cmd.rw.command_id;
 				commit_desc->cqid = w->cqid;

@@ -177,6 +177,7 @@ Makefile.local
 
 /configs/**
 !/configs/defconfig.conf
+!/configs/read-ftl.conf
 !/configs/swarmio.conf
 
 *.txt

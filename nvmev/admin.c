@@ -72,6 +72,8 @@ void vdev_delete_sq(struct nvme_submission_queue *sq)
 	kfree(sq->nsecs_starts);
 	sq->nsecs_starts = NULL;
 #endif
+	kfree(sq->statuses);
+	sq->statuses = NULL;
 	kfree(sq->nsecs_targets);
 	sq->nsecs_targets = NULL;
 #endif
@@ -273,6 +275,13 @@ static void admin_create_sq(int eid)
 				    GFP_KERNEL);
 	if (!sq->nsecs_targets)
 		goto err;
+#ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
+	if (vdev->ns[0].ftl) {
+		sq->statuses = kcalloc(sq->queue_size, sizeof(*sq->statuses), GFP_KERNEL);
+		if (!sq->statuses)
+			goto err;
+	}
+#endif
 #endif
 
 	cmd_buffer_start =
@@ -464,6 +473,8 @@ static void admin_identify_namespace(int eid)
 	ns->nsze = (vdev->ns[nsid].size >> ns->lbaf[ns->flbas].ds);
 	ns->ncap = ns->nsze;
 	ns->nuse = ns->nsze;
+	if (vdev->ns[nsid].ftl)
+		ns->nsattr |= NVME_NS_ATTR_RO;
 
 	__make_cq_entry(eid, NVME_SC_SUCCESS);
 }
