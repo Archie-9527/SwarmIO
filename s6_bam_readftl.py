@@ -162,19 +162,35 @@ def plan(size, valid, hot):
 def counters(before, after, n, size, extra):
     def read(snap):
         line = next((x for x in snap.splitlines() if x.startswith("host_reads=")), "")
-        return {k: int(v) for k, v in fields(line).items()}
+        totals = {k: int(v) for k, v in fields(line).items()}
+        detail = next((x for x in snap.splitlines() if x.startswith("array_bytes=")), "")
+        totals.update({k: int(v) for k, v in fields(detail).items()
+                       if k != "max_model_latency_ns"})
+        return totals
+
+    cfg = fields(" ".join(after.splitlines()))
+    unit = int(cfg.get("nand_output_granularity_bytes", 512))
     a, b = read(before), read(after)
+    require(a.keys() == b.keys(), "两次快照的统计字段不一致。")
     if b["host_reads"] == n + extra:
         s, mode = b, "post"
     elif b["host_reads"] - a["host_reads"] == n + extra:
         s, mode = {k: v - a[k] for k, v in b.items()}, "delta"
     else:
         raise ValueError("host_reads 与主读和补充读不匹配，请检查并发访问或复位。")
+    requested = s.get("requested_bytes", s["channel_bytes"])
     require(all(v >= 0 for v in s.values()) and 0 <= extra <= n and
             s["host_bytes"] == n * size + extra * 512 and
             s["groups"] == s["array_reads"] + s["hits"] + s["inflight"] and
-            0 < s["groups"] <= s["fragments"] and 0 < s["channel_bytes"] <= s["host_bytes"],
+            0 < s["groups"] <= s["fragments"] and
+            0 < requested <= s["host_bytes"] and unit >= 512 and
+            s["channel_bytes"] % unit == 0 and
+            requested <= s["channel_bytes"] <= (requested // 512) * unit,
             "FTL 统计与请求不一致，请检查本轮快照和日志。")
+    s["channel_read_amp"] = s["channel_bytes"] / s["host_bytes"]
+    if "array_bytes" in s:
+        s["array_read_amp"] = s["array_bytes"] / s["host_bytes"]
+        s["mean_model_ns"] = s["model_latency_ns"] / s["host_reads"]
     return s, mode
 
 def run_one(folder, args, ctrl, valid, size, threads, queues, reqs, iteration):
@@ -216,7 +232,9 @@ def run_one(folder, args, ctrl, valid, size, threads, queues, reqs, iteration):
     print(f"主读 {n}，额外读 {extra}，{rate/1e6:.4f} MIOPS，统计方式 {mode}，{s}", flush=True)
     return dict(io_bytes=size, threads=threads, qps=queues, repeat=iteration, working_bytes=blocks*size,
                 main_ops=n, extra=extra, elapsed_us=us, main_miops=rate/1e6, nvme_miops=(n+extra)/us,
-                counter_mode=mode, **s)
+                counter_mode=mode, **{k: v for k, v in fields(" ".join(after.splitlines())).items()
+                                      if k in ("mapping_policy", "mapping_mode", "mapping_seed",
+                                               "nand_output_granularity_bytes", "stats_sample_rate")}, **s)
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)

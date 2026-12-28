@@ -2,11 +2,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include "model.h"
+#include "profile.h"
 
 #define CAP (20ULL << 30)
 static const struct rftl_geometry sample = {
 	.num_channels = 8, .luns_per_channel = 8, .planes_per_lun = 2,
 	.blocks_per_plane = 40, .flash_pages_per_block = 256,
+	.nand_output_granularity_bytes = 512,
 	.logical_page_bytes = 4096, .flash_page_bytes = 16384,
 	.nand_read_ns = 4000, .controller_and_mapping_ns = 500,
 	.channel_bytes_per_sec = 2048000000ULL, .pcie_bytes_per_sec = 64000000000ULL,
@@ -186,11 +188,170 @@ static void concurrent(struct read_ftl *f)
 	assert(f->channels[0].next_free == 4500 + 2000 * 250);
 }
 
+static void layouts(void)
+{
+	struct rftl_geometry g = sample;
+	struct read_ftl a, b;
+	enum rftl_layout layout;
+	bool table;
+	u64 n = 3 * 2 * 2 * 1 * 8 * 4;
+	bool used[384];
+	u64 first[384];
+
+	assert(!rftl_parse_mapping("striped", "auto", &layout, &table));
+	assert(!table && layout == RFTL_CHANNEL_FIRST);
+	assert(!rftl_parse_mapping("table", "auto", &layout, &table) && table);
+	assert(!rftl_parse_mapping("random", "auto", &layout, &table) && table);
+	assert(!rftl_parse_mapping("lun_first", "arithmetic", &layout, &table) && !table);
+	assert(!rftl_parse_mapping("plane_first", "table", &layout, &table) && table);
+	assert(!rftl_parse_mapping("channel_first", "table", &layout, &table) && table);
+	assert(rftl_parse_mapping("random", "arithmetic", &layout, &table) == -EINVAL);
+	assert(rftl_parse_mapping("table", "arithmetic", &layout, &table) == -EINVAL);
+	assert(rftl_parse_mapping("unknown", "auto", &layout, &table) == -EINVAL);
+	assert(rftl_parse_mapping("striped", "other", &layout, &table) == -EINVAL);
+	g.num_channels = 3;
+	g.luns_per_channel = 2;
+	g.blocks_per_plane = 1;
+	g.flash_pages_per_block = 8;
+	for (int p = RFTL_CHANNEL_FIRST; p <= RFTL_RANDOM; p++) {
+		g.layout = p;
+		g.mapping_seed = 0;
+		assert(!rftl_init(&a, &g, CAP, 0, p == RFTL_RANDOM, 1));
+		assert(!rftl_init(&b, &g, CAP, 0, true, 1));
+		memset(used, 0, sizeof(used));
+		for (u64 i = 0; i < n; i++) {
+			struct rftl_ppa x = rftl_lookup(&a, i);
+			struct rftl_ppa y = rftl_lookup(&b, i);
+			u64 slot = x.key * 4 + x.subpage;
+
+			assert(x.key == y.key && x.subpage == y.subpage);
+			assert(slot < n && !used[slot]);
+			used[slot] = true;
+			first[i] = slot;
+			if (i == 4 && p != RFTL_RANDOM) {
+				assert(x.channel == (p == RFTL_CHANNEL_FIRST));
+				assert(x.lun == (p == RFTL_LUN_FIRST));
+				assert(x.plane == (p == RFTL_PLANE_FIRST));
+			}
+		}
+		rftl_destroy(&a);
+		rftl_destroy(&b);
+	}
+	assert(rftl_init(&a, &g, CAP, 0, false, 1) == -EINVAL);
+	g.mapping_seed = 1;
+	assert(!rftl_init(&a, &g, CAP, 0, true, 1));
+	assert(memcmp(first, a.l2p, sizeof(first)));
+	rftl_destroy(&a);
+}
+
+static void granularity(void)
+{
+	struct rftl_geometry g = sample;
+	struct read_ftl f;
+	u64 t[2];
+	const u32 invalid[] = {0, 256, 1536, 32768};
+
+	for (int i = 0; i < 4; i++) {
+		g.nand_output_granularity_bytes = invalid[i];
+		assert(rftl_init(&f, &g, CAP, 0, false, 1) == -EINVAL);
+	}
+	g.nand_output_granularity_bytes = 4096;
+	assert(!rftl_init(&f, &g, CAP, 0, false, 1));
+	assert(rftl_reference(&g, 512).latency == 6508);
+	assert(rftl_reference(&g, 512).sched == 2000);
+	assert(one(&f, 0, 512, 0) == 6508);
+	assert(f.channels[0].stats.channel_busy_ns == 2000);
+	assert(f.channels[0].stats.array_busy_ns == 4000);
+	assert(f.channels[0].stats.requested_bytes == 512);
+	assert(f.pcie_busy_ns == 8 && f.model_latency_ns == 6508);
+	assert(one(&f, 1, 512, 0) == 8508);
+	assert(f.channels[0].stats.lun_wait_ns == 6000);
+	assert(f.max_model_latency_ns == 8508);
+	rftl_reset(&f);
+	assert(!f.pcie_busy_ns && !f.model_latency_ns && !f.max_model_latency_ns);
+	assert(!f.channels[0].stats.channel_busy_ns && !f.channels[0].stats.lun_wait_ns);
+	one(&f, 7, 1024, 0);
+	assert(f.channels[0].stats.output_bytes == 8192);
+	rftl_reset(&f);
+	one(&f, 31, 1024, 0);
+	assert(f.channels[0].stats.output_bytes == 4096);
+	assert(f.channels[1].stats.output_bytes == 4096);
+	assert(f.pcie_wait_ns == 0);
+	rftl_reset(&f);
+	rftl_add(&f, 0, 0, 512, 0, &t[0]);
+	rftl_add(&f, 0, 32, 512, 0, &t[1]);
+	rftl_finish(&f, 0, 0);
+	assert(f.pcie_wait_ns == 8 && f.pcie_busy_ns == 16);
+	assert(f.model_latency_ns == t[0] + t[1]);
+	rftl_reset(&f);
+	rftl_add(&f, 0, 0, 512, 0, &t[0]);
+	rftl_add(&f, 0, 256, 512, 0, &t[1]);
+	rftl_finish(&f, 0, 0);
+	assert(f.channels[0].stats.channel_wait_ns == 2000);
+	rftl_destroy(&f);
+
+	/* Compare every pair of sectors against a separate interval oracle,
+	 * including bit 63 and a single 32 KiB burst. */
+	g.flash_page_bytes = 32768;
+	g.blocks_per_plane = 20;
+	for (u32 n = 1; n <= 64; n *= 2) {
+		g.nand_output_granularity_bytes = n * 512;
+		assert(!rftl_init(&f, &g, CAP, 0, false, 1));
+		for (u32 x = 0; x < 64; x++)
+			for (u32 y = x; y < 64; y++) {
+				u64 bursts = x / n == y / n ? 1 : 2;
+
+				rftl_reset(&f);
+				rftl_add(&f, 0, x, 512, 0, &t[0]);
+				rftl_add(&f, 0, y, 512, 0, &t[1]);
+				rftl_finish(&f, 0, 0);
+				assert(f.channels[0].stats.output_bytes == bursts * n * 512);
+				assert(f.channels[0].stats.requested_bytes == (x == y ? 512 : 1024));
+				assert(f.channels[0].stats.misses == 1 && f.host_bytes == 1024);
+			}
+		rftl_destroy(&f);
+	}
+}
+
+static void profiling(void)
+{
+	struct read_ftl f;
+	struct rftl_hist h = {0};
+	u32 left = 0;
+
+	assert(!rftl_percentile(&h, 500));
+	for (int i = 0; i < 1000; i++)
+		rftl_observe(&h, i);
+	assert(rftl_percentile(&h, 500) == 511);
+	assert(rftl_percentile(&h, 990) == 999);
+	rftl_observe(&h, UINT64_MAX);
+	assert(rftl_percentile(&h, 1000) == UINT64_MAX);
+	assert(!rftl_init(&f, &sample, CAP, 0, false, 1));
+	assert(!rftl_sample(&f, &left));
+	f.profile = calloc(1, sizeof(*f.profile));
+	assert(f.profile);
+	spin_lock_init(&f.profile->lock);
+	f.profile->interval = 3;
+	rftl_completion(&f, &left, 10, 10, 10, 20, 30);
+	for (int i = 0; i < 7; i++)
+		rftl_completion(&f, &left, 10, 20, 12, 15, 21);
+	assert(f.profile->hist[RFTL_MODEL].count == 3);
+	assert(f.profile->hist[RFTL_ACTUAL].sum == 33);
+	assert(f.profile->hist[RFTL_LATE].sum == 3);
+	assert(f.profile->hist[RFTL_COPY].sum == 9);
+	rftl_reset(&f);
+	assert(f.profile->interval == 3 && !f.profile->hist[RFTL_ACTUAL].count);
+	rftl_destroy(&f);
+}
+
 int main(void)
 {
 	struct read_ftl f = {0};
 
 	geometry();
+	layouts();
+	granularity();
+	profiling();
 	assert(!rftl_init(&f, &sample, CAP, 0, false, 2));
 	assert(f.capacity == CAP && !f.l2p);
 	assert(rftl_lookup(&f, CAP / 4096 - 1).block == 39);

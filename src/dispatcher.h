@@ -47,6 +47,7 @@ struct swarmio_dispatcher {
 	unsigned int cpu_id;
 
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
+	u32 ftl_sample_remaining;
 	struct swarmio_stats stats_target;
 	struct swarmio_stats stats_dispatch;
 #endif

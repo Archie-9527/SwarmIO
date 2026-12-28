@@ -17,6 +17,9 @@
 #include <linux/sched/clock.h>
 
 #include "committer.h"
+#ifdef CONFIG_SWARMIO_PROFILE_REQ
+#include "ftl/profile.h"
+#endif
 #include "common.h"
 #include "dispatcher.h"
 #include "nvmev/nvme_vdev.h"
@@ -152,6 +155,9 @@ void swarmio_complete(struct swarmio_committer *committer,
 		if (desc->is_completed && j == new_head) {
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
 			if (!desc->is_internal) {
+				rftl_completion(vdev->ns[0].ftl, &committer->ftl_sample_remaining,
+						desc->nsecs_start, desc->nsecs_target, desc->nsecs_issued,
+						desc->nsecs_copied, desc->nsecs_end_cpl);
 				__set_stats_add(&committer->stats_wait_cpl,
 						desc->nsecs_start_cpl,
 						desc->nsecs_copied);

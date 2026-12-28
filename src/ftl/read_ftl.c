@@ -1,27 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/ktime.h>
 #include <linux/moduleparam.h>
 #include <linux/seq_file.h>
 #include "read_ftl.h"
 #include "model.h"
+#include "profile.h"
 #include "dispatcher.h"
 #include "nvmev/nvme_vdev.h"
 
 static char model_type[24] = "simple";
 static char mapping_policy[16] = "striped";
+static char mapping_mode[16] = "auto";
+static bool table_mapping;
+static unsigned int stats_sample_rate;
 static char preload[16] = "existing";
 static unsigned long long valid_bytes;
 module_param_string(model_type, model_type, sizeof(model_type), 0444);
 module_param_string(mapping_policy, mapping_policy, sizeof(mapping_policy), 0444);
+module_param_string(mapping_mode, mapping_mode, sizeof(mapping_mode), 0444);
 module_param_string(preload, preload, sizeof(preload), 0444);
 module_param(valid_bytes, ullong, 0444);
+module_param(stats_sample_rate, uint, 0444);
+MODULE_PARM_DESC(stats_sample_rate, "Sample one in N reads and batches (requires profile_req, 0 disables)");
+MODULE_PARM_DESC(mapping_seed, "Seed for random LPN placement");
+MODULE_PARM_DESC(nand_output_granularity_bytes, "Minimum aligned channel output in bytes");
 MODULE_PARM_DESC(model_type, "simple (default) or read_ftl");
-MODULE_PARM_DESC(mapping_policy, "striped or table (materialized stripes)");
+MODULE_PARM_DESC(mapping_policy, "striped/channel_first, lun_first, plane_first, random, legacy table");
+MODULE_PARM_DESC(mapping_mode, "auto, arithmetic, table");
 MODULE_PARM_DESC(preload, "existing or pattern (overwrite valid range)");
 MODULE_PARM_DESC(valid_bytes, "Prepared prefix in bytes, 0 means full namespace");
 
 static struct rftl_geometry geometry = {
 	.num_channels = 8, .luns_per_channel = 8, .planes_per_lun = 2,
 	.blocks_per_plane = 40, .flash_pages_per_block = 256,
+	.mapping_seed = 42, .nand_output_granularity_bytes = RFTL_SECTOR,
 	.logical_page_bytes = 4096, .flash_page_bytes = 16384,
 	.nand_read_ns = 4000, .controller_and_mapping_ns = 500,
 	.channel_bytes_per_sec = 2048000000ULL, .pcie_bytes_per_sec = 64000000000ULL,
@@ -30,6 +42,8 @@ static struct rftl_geometry geometry = {
 };
 
 #define GEOMETRY_PARAM(field, type) module_param_named(field, geometry.field, type, 0444)
+GEOMETRY_PARAM(mapping_seed, uint);
+GEOMETRY_PARAM(nand_output_granularity_bytes, uint);
 GEOMETRY_PARAM(num_channels, uint);
 GEOMETRY_PARAM(luns_per_channel, uint);
 GEOMETRY_PARAM(planes_per_lun, uint);
@@ -51,9 +65,15 @@ int read_ftl_configure(struct swarmio_cfg *cfg, bool *enabled)
 	if (!strcmp(model_type, "simple") || !strcmp(model_type, "simple_timing_model"))
 		return 0;
 	if (strcmp(model_type, "read_ftl") ||
-	    (strcmp(mapping_policy, "striped") && strcmp(mapping_policy, "table")) ||
+	    rftl_parse_mapping(mapping_policy, mapping_mode, &geometry.layout, &table_mapping) ||
 	    (strcmp(preload, "existing") && strcmp(preload, "pattern")))
 		return -EINVAL;
+#ifndef CONFIG_SWARMIO_PROFILE_REQ
+	if (stats_sample_rate) {
+		SWARMIO_ERROR("stats_sample_rate requires a profile_req=1 build\n");
+		return -EINVAL;
+	}
+#endif
 #ifdef CONFIG_SWARMIO_WORKER_SKIP_IO
 	SWARMIO_ERROR("read_ftl requires skip_io=0\n");
 	return -EINVAL;
@@ -119,12 +139,33 @@ static void schedule_reads(struct read_ftl *ftl, u32 id, struct nvme_command *cm
 	rftl_finish(ftl, id, arrival);
 }
 
+static void schedule_profiled(struct read_ftl *ftl, struct swarmio_dispatcher *dispatcher,
+			      struct nvme_command *cmds, int count, u64 arrival,
+			      u64 *targets, u16 *statuses)
+{
+#ifdef CONFIG_SWARMIO_PROFILE_REQ
+	bool sample = rftl_sample(ftl, &dispatcher->ftl_sample_remaining);
+	u64 start = sample ? ktime_get_ns() : 0;
+#endif
+
+	schedule_reads(ftl, dispatcher->id, cmds, count, arrival, targets, statuses);
+#ifdef CONFIG_SWARMIO_PROFILE_REQ
+	if (sample) {
+		u64 elapsed = ktime_get_ns() - start;
+
+		spin_lock(&ftl->profile->lock);
+		rftl_observe(&ftl->profile->hist[RFTL_BATCH], elapsed);
+		spin_unlock(&ftl->profile->lock);
+	}
+#endif
+}
+
 static bool read_single(struct swarmio_nvme_ns *ns, struct nvme_sched_info *info)
 {
 	u16 status;
 
-	schedule_reads(ns->ftl, info->dispatcher->id, info->cmd, 1,
-		       info->nsecs_start, &info->nsecs_target, &status);
+	schedule_profiled(ns->ftl, info->dispatcher, info->cmd, 1,
+			  info->nsecs_start, &info->nsecs_target, &status);
 	info->status = status;
 	return true;
 }
@@ -144,7 +185,7 @@ static void read_batch(struct swarmio_nvme_ns *ns, struct nvme_command *cmds,
 	for (i = 0; i < count; i++)
 		starts[i] = arrival;
 #endif
-	schedule_reads(ns->ftl, dispatcher->id, cmds, count, arrival, targets, statuses);
+	schedule_profiled(ns->ftl, dispatcher, cmds, count, arrival, targets, statuses);
 }
 #endif
 
@@ -157,12 +198,22 @@ int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 	if (!ftl)
 		return -ENOMEM;
 	ret = rftl_init(ftl, &geometry, dev->config.storage_size, valid_bytes,
-			!strcmp(mapping_policy, "table"), dev->config.num_service_units);
+			table_mapping, dev->config.num_service_units);
 	if (ret) {
 		SWARMIO_ERROR("read_ftl initialization failed (%d), storage=%lu bytes\n",
 			      ret, dev->config.storage_size);
 		kfree(ftl);
 		return ret;
+	}
+	if (stats_sample_rate) {
+		ftl->profile = kvcalloc(1, sizeof(*ftl->profile), GFP_KERNEL);
+		if (!ftl->profile) {
+			rftl_destroy(ftl);
+			kfree(ftl);
+			return -ENOMEM;
+		}
+		spin_lock_init(&ftl->profile->lock);
+		ftl->profile->interval = stats_sample_rate;
 	}
 	if (!strcmp(preload, "pattern")) {
 		__le64 *data = dev->storage_mapped;
@@ -196,15 +247,48 @@ void read_ftl_remove_namespace(struct swarmio_nvme_ns *ns)
 	ns->ftl = NULL;
 }
 
+static void show_profile(struct seq_file *out, struct rftl_profile *p)
+{
+	static const char * const names[] = {
+		"model", "actual", "lateness", "copy", "schedule_batch"
+	};
+	struct rftl_hist *h;
+	u32 i;
+
+	seq_printf(out, "stats_sample_rate=%u\n", p ? p->interval : 0);
+	if (!p)
+		return;
+	h = kmalloc(sizeof(*h), GFP_KERNEL);
+	if (!h) {
+		seq_puts(out, "profile_error=ENOMEM\n");
+		return;
+	}
+	for (i = 0; i < RFTL_METRICS; i++) {
+		spin_lock(&p->lock);
+		*h = p->hist[i];
+		spin_unlock(&p->lock);
+		seq_printf(out, "metric=%s samples=%llu sum_ns=%llu max_ns=%llu "
+			   "p50_ns=%llu p95_ns=%llu p99_ns=%llu p999_ns=%llu\n",
+			   names[i], h->count, h->sum, h->peak, rftl_percentile(h, 500),
+			   rftl_percentile(h, 950), rftl_percentile(h, 990),
+			   rftl_percentile(h, 999));
+	}
+	kfree(h);
+}
+
 void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 {
 	const struct rftl_geometry *g = &ftl->g;
 	struct rftl_stats total = {};
-	u64 reads, bytes;
+	u64 reads, bytes, busy, wait_ns, latency, peak;
 	u32 i;
 
 	seq_printf(out, "model_type=read_ftl mapping_policy=%s preload=%s capacity=%llu valid_bytes=%llu max_io_bytes=%u\n",
 		   mapping_policy, preload, ftl->capacity, ftl->valid_bytes, RFTL_MAX_IO);
+	seq_printf(out, "mapping_mode=%s mapping_seed=%u nand_output_granularity_bytes=%u l2p_bytes=%llu\n",
+		   ftl->l2p ? "table" : "arithmetic", g->mapping_seed,
+		   g->nand_output_granularity_bytes,
+		   ftl->l2p ? (ftl->capacity / g->logical_page_bytes) * (u64)sizeof(u64) : 0ULL);
 	seq_printf(out, "num_channels=%u luns_per_channel=%u planes_per_lun=%u blocks_per_plane=%u flash_pages_per_block=%u logical_page_bytes=%u flash_page_bytes=%u\n",
 		   g->num_channels, g->luns_per_channel, g->planes_per_lun,
 		   g->blocks_per_plane, g->flash_pages_per_block,
@@ -231,20 +315,40 @@ void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 		spin_lock(&ch->lock);
 		s = ch->stats;
 		spin_unlock(&ch->lock);
-		seq_printf(out, "channel=%u groups=%llu array_reads=%llu output_bytes=%llu\n",
-			   i, s.groups, s.misses, s.output_bytes);
+		seq_printf(out, "channel=%u groups=%llu array_reads=%llu output_bytes=%llu "
+			   "requested_bytes=%llu channel_busy_ns=%llu array_busy_ns=%llu "
+			   "lun_wait_ns=%llu channel_wait_ns=%llu hits=%llu inflight=%llu\n",
+			   i, s.groups, s.misses, s.output_bytes, s.requested_bytes,
+			   s.channel_busy_ns, s.array_busy_ns, s.lun_wait_ns,
+			   s.channel_wait_ns, s.hits, s.inflight);
 		total.fragments += s.fragments;
 		total.groups += s.groups;
 		total.misses += s.misses;
 		total.hits += s.hits;
 		total.inflight += s.inflight;
 		total.output_bytes += s.output_bytes;
+		total.requested_bytes += s.requested_bytes;
+		total.channel_busy_ns += s.channel_busy_ns;
+		total.array_busy_ns += s.array_busy_ns;
+		total.lun_wait_ns += s.lun_wait_ns;
+		total.channel_wait_ns += s.channel_wait_ns;
 	}
 	spin_lock(&ftl->pcie_lock);
 	reads = ftl->host_reads;
 	bytes = ftl->host_bytes;
+	busy = ftl->pcie_busy_ns;
+	wait_ns = ftl->pcie_wait_ns;
+	latency = ftl->model_latency_ns;
+	peak = ftl->max_model_latency_ns;
 	spin_unlock(&ftl->pcie_lock);
 	seq_printf(out, "host_reads=%llu host_bytes=%llu fragments=%llu groups=%llu array_reads=%llu hits=%llu inflight=%llu channel_bytes=%llu\n",
 		   reads, bytes, total.fragments, total.groups, total.misses,
 		   total.hits, total.inflight, total.output_bytes);
+	seq_printf(out, "array_bytes=%llu requested_bytes=%llu array_busy_ns=%llu channel_busy_ns=%llu "
+		   "lun_wait_ns=%llu channel_wait_ns=%llu pcie_busy_ns=%llu pcie_wait_ns=%llu "
+		   "model_latency_ns=%llu max_model_latency_ns=%llu\n",
+		   total.misses * g->flash_page_bytes, total.requested_bytes,
+		   total.array_busy_ns, total.channel_busy_ns, total.lun_wait_ns,
+		   total.channel_wait_ns, busy, wait_ns, latency, peak);
+	show_profile(out, ftl->profile);
 }

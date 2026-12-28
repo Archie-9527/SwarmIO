@@ -15,6 +15,9 @@
 #include <linux/sched/clock.h>
 
 #include "committer.h"
+#ifdef CONFIG_SWARMIO_PROFILE_REQ
+#include "ftl/profile.h"
+#endif
 #include "common.h"
 #include "dispatcher.h"
 #include "nvmev/nvme_vdev.h"
@@ -603,6 +606,8 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 			}
 			commit_desc->nsecs_target = w->nsecs_target;
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
+			commit_desc->nsecs_start = w->nsecs_start;
+			commit_desc->nsecs_issued = w->nsecs_issued;
 			commit_desc->nsecs_copied = w->nsecs_copied;
 #endif
 			smp_store_release(&commit_desc->is_valid, true);
@@ -627,6 +632,10 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 					w->nsecs_start_cpl, w->nsecs_copied);
 			__set_stats_add(&worker->stats_fill_cpl,
 					w->nsecs_end_cpl, w->nsecs_start_cpl);
+			if (!w->is_internal)
+				rftl_completion(vdev->ns[0].ftl, &worker->ftl_sample_remaining,
+						w->nsecs_start, w->nsecs_target, w->nsecs_issued,
+						w->nsecs_copied, w->nsecs_end_cpl);
 			if (w->nsecs_target > w->nsecs_start) {
 				worker->stats_error.sum +=
 					((w->nsecs_end_cpl - w->nsecs_target) *

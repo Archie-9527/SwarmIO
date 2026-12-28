@@ -25,9 +25,60 @@ class ReadFtlTests(unittest.TestCase):
     def test_model(self):
         run_c((ROOT / 'tests/read_ftl_test.c').read_text())
 
+    def test_snapshot_format(self):
+        source = (ROOT / 'src/ftl/read_ftl.c').read_text()
+        run_c(r'''
+#include "profile.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdarg.h>
+#define kmalloc(size, flags) malloc(size)
+#define kfree free
+#define seq_puts(out, text) seq_printf(out, "%s", text)
+struct seq_file { char buf[8192]; };
+static const char *mapping_policy = "random", *preload = "existing";
+static void seq_printf(struct seq_file *out, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void seq_printf(struct seq_file *out, const char *fmt, ...) {
+    size_t used = strlen(out->buf);
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out->buf + used, sizeof(out->buf) - used, fmt, ap);
+    va_end(ap);
+    assert(n > 0 && used + n < sizeof(out->buf));
+}
+''' + source[source.index("static void show_profile"):] + r'''
+int main(void) {
+    struct rftl_geometry g = {1,1,1,1,8,4096,16384,4000,500,2048000000ULL,
+                              64000000000ULL,true,true,true,RFTL_RANDOM,42,4096};
+    struct read_ftl f;
+    struct seq_file out = {0};
+    u64 t;
+    u32 left = 0;
+    assert(!rftl_init(&f, &g, 131072, 0, true, 1));
+    rftl_add(&f, 0, 0, 512, 0, &t);
+    rftl_finish(&f, 0, 0);
+    read_ftl_show(&out, &f);
+    assert(strstr(out.buf, "mapping_mode=table mapping_seed=42 nand_output_granularity_bytes=4096"));
+    assert(strstr(out.buf, "stats_sample_rate=0"));
+    assert(strstr(out.buf, "host_reads=1 host_bytes=512"));
+    assert(strstr(out.buf, "channel_bytes=4096"));
+    assert(strstr(out.buf, "array_bytes=16384 requested_bytes=512"));
+    assert(strstr(out.buf, "model_latency_ns=6508"));
+    f.profile = calloc(1, sizeof(*f.profile));
+    spin_lock_init(&f.profile->lock);
+    f.profile->interval = 1;
+    rftl_completion(&f, &left, 0, t, 100, 200, t+5);
+    out.buf[0] = 0;
+    read_ftl_show(&out, &f);
+    assert(strstr(out.buf, "metric=lateness samples=1 sum_ns=5 max_ns=5 p50_ns=5"));
+    rftl_destroy(&f);
+}
+''')
+
     def test_mixed_commands(self):
         src = (ROOT / 'src/ftl/read_ftl.c').read_text()
-        adapter = src[src.index('static u16 read_status'):src.index('static bool read_single')]
+        adapter = src[src.index('static u16 read_status'):src.index('static void schedule_profiled')]
         run_c(r'''
 #include "model.h"
 #include <assert.h>
@@ -52,7 +103,7 @@ struct nvme_command {
 int main(void) {
     struct read_ftl f = {0};
     struct rftl_geometry g = {1,1,1,1,8,4096,16384,4000,500,2048000000ULL,
-                              64000000000ULL,true,true,true};
+                              64000000000ULL,true,true,true,RFTL_CHANNEL_FIRST,42,512};
     struct nvme_command cmds[] = {
         {{nvme_cmd_read, 1}, {0, 0}},
         {{nvme_cmd_flush, U32_MAX}},
@@ -157,6 +208,10 @@ class LoadTests(unittest.TestCase):
             (Path(tmp) / 'configs').symlink_to(ROOT / 'configs')
             ftl = args('-i', 'configs/read-ftl.conf')
             self.assertIn('model_type=read_ftl', ftl)
+            self.assertIn('mapping_mode=auto', ftl)
+            self.assertIn('stats_sample_rate=0', ftl)
+            self.assertIn('mapping_seed=42', ftl)
+            self.assertIn('nand_output_granularity_bytes=512', ftl)
             self.assertIn('pcie_bytes_per_sec=64000000000', ftl)
             self.assertIn('enable_inflight_merge=1', ftl)
             self.assertFalse(any(k.startswith('read_sched_delay=') for k in ftl))
@@ -195,3 +250,33 @@ class LoadTests(unittest.TestCase):
                                      capture_output=True, text=True, timeout=5)
                 self.assertEqual(run.returncode == 0, allowed, run.stderr)
                 self.assertEqual('called' in run.stdout, allowed)
+
+
+class StageOneCounters(unittest.TestCase):
+    def test_s6_snapshot_units_and_delta(self):
+        # Only exercise the pure snapshot reader, independent of CUDA/BaM.
+        source = (ROOT / "s6_bam_readftl.py").read_text()
+        scope = {}
+        for start, end in (("def require(", "def output("), ("def fields(", "def runtime("),
+                           ("def counters(", "def run_one(")):
+            exec(source[source.index(start):source.index(end)], scope)
+
+        def snapshot(n, output, legacy=False):
+            row = (f"host_reads={n} host_bytes={512*n} fragments={n} groups={n} "
+                   f"array_reads={n} hits=0 inflight=0 channel_bytes={output}\n")
+            if legacy:
+                return row
+            return ("nand_output_granularity_bytes=4096\n" + row +
+                    f"array_bytes={16384*n} requested_bytes={512*n} "
+                    f"model_latency_ns={6508*n} max_model_latency_ns=6508\n")
+
+        counters = scope["counters"]
+        s, mode = counters(snapshot(1, 4096), snapshot(3, 12288), 2, 512, 0)
+        self.assertEqual((mode, s["channel_read_amp"], s["array_read_amp"],
+                          s["mean_model_ns"]), ("delta", 8, 32, 6508))
+        with self.assertRaises(ValueError):
+            counters(snapshot(0, 0), snapshot(2, 12288), 2, 512, 0)
+        with self.assertRaises(ValueError):
+            counters(snapshot(0, 0), snapshot(2, 1536), 2, 512, 0)
+        s, mode = counters(snapshot(0, 0, True), snapshot(2, 1024, True), 2, 512, 0)
+        self.assertEqual((mode, s["channel_read_amp"]), ("post", 1))

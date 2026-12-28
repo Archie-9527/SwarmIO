@@ -96,7 +96,8 @@ parse_config() {
         if $section_match; then
             case "$k" in
                 model_type)           model_type="$v" ;;
-                mapping_policy|preload|valid_bytes|num_channels|luns_per_channel|planes_per_lun|\
+                mapping_policy|mapping_mode|mapping_seed|stats_sample_rate|nand_output_granularity_bytes|\
+                preload|valid_bytes|num_channels|luns_per_channel|planes_per_lun|\
                 blocks_per_plane|flash_pages_per_block|logical_page_bytes|flash_page_bytes|\
                 nand_read_ns|controller_and_mapping_ns|channel_bytes_per_sec|pcie_bytes_per_sec|\
                 enable_page_coalescing|enable_page_buffer|enable_inflight_merge)

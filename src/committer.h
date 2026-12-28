@@ -26,6 +26,7 @@ struct swarmio_commit_desc {
 
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
 	unsigned long long nsecs_target;
+	unsigned long long nsecs_start, nsecs_issued;
 	unsigned long long nsecs_copied;
 	unsigned long long nsecs_start_cpl;
 	unsigned long long nsecs_end_cpl;
@@ -61,6 +62,7 @@ struct swarmio_committer {
 	unsigned int cpu_id;
 
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
+	u32 ftl_sample_remaining;
 	struct swarmio_stats stats_wait_cpl;
 	struct swarmio_stats stats_fill_cpl;
 #endif
