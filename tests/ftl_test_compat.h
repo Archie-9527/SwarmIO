@@ -9,7 +9,8 @@
 #include <string.h>
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+/* Match Linux u64 for %llu in seq_printf, even when uint64_t is unsigned long. */
+typedef unsigned long long u64;
 typedef pthread_mutex_t spinlock_t;
 #define spin_lock_init(p) pthread_mutex_init(p, NULL)
 #define spin_lock(p) pthread_mutex_lock(p)
