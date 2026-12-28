@@ -56,7 +56,7 @@ sudo env IDXD_INCLUDE=/home/zhaohq/swarmio-deps/6.8.0-149-generic/ubuntu/linux-h
   bash scripts/run_paper_baseline.sh --run --out results/Baseline-author
 ```
 
-通常不需要设置此变量：脚本先检查既有的 `dsa/.*.o.cmd` 和 `src/.*.o.cmd`，恢复成功编译时的包含路径。
+通常不需要设置此变量：脚本先检查`build/dsa/.*.o.cmd` 和 `build/src/.*.o.cmd`，也兼容旧路径，恢复成功编译时的包含路径。
 已显式设置但无效时会停止，不会悄悄使用另一套头文件。
 
 Ctrl+C 会请求 BaM 排空，等待程序退出，然后按开始前保存的参数恢复原模块与绑定。

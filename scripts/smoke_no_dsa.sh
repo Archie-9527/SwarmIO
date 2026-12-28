@@ -205,8 +205,8 @@ EOF
 
 report '正在编译 SwarmIO 和 BaM'
 bash scripts/build.sh -i "$cpu_config"
-swarmio_deps=$(modinfo -F depends ./swarmio.ko)
-swarmio_namespaces=$(modinfo -F import_ns ./swarmio.ko)
+swarmio_deps=$(modinfo -F depends ./build/swarmio.ko)
+swarmio_namespaces=$(modinfo -F import_ns ./build/swarmio.ko)
 case ",$swarmio_deps," in
     *,idxd,*|*,idxd_bus,*) fail 'CPU 构建产物仍声明 IDXD 模块依赖' ;;
 esac
@@ -220,7 +220,7 @@ fi
 CMAKE_ARGS="$bam_cmake_args" bash scripts/build_bam.sh --clean
 
 bam_module=bam/Release/module/libnvm.ko
-for module in swarmio.ko "$bam_module"; do
+for module in build/swarmio.ko "$bam_module"; do
     vermagic=$(modinfo -F vermagic "$module")
     [[ ${vermagic%% *} == "$kernel_release" ]] || fail "$module 与运行内核 $kernel_release 不匹配"
 done
@@ -228,7 +228,7 @@ report '编译完成'
 (( ! build_only )) || exit 0
 
 installed_module=$(modinfo -n swarmio)
-cmp -s swarmio.ko "$installed_module" || fail "modprobe 会使用不同的模块 $installed_module"
+cmp -s build/swarmio.ko "$installed_module" || fail "modprobe 会使用不同的模块 $installed_module"
 started=$(date '+%Y-%m-%d %H:%M:%S')
 capture_kernel_log || fail '无法读取本轮内核日志'
 

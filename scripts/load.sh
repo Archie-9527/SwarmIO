@@ -4,6 +4,7 @@ set -e
 
 script_dir=$(dirname $(realpath $0))
 cd "${script_dir}/.."
+# Only used by the isolated branch runner, which rewrites modprobe to insmod.
 module_path="${script_dir}/../swarmio.ko"
 
 usage()     {

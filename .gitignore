@@ -173,6 +173,7 @@ sphinx_*/
 Makefile.local
 
 # SwarmIO
+/build/
 /results
 
 /configs/**

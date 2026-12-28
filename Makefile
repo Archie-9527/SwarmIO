@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build
-PWD       := $(shell pwd)
 MODDIR ?= /lib/modules/$(shell uname -r)/extra
 
 max_queues ?= 64
@@ -20,8 +19,36 @@ use_cas_timing_update ?= n
 use_disp_dma ?= y
 use_worker_dma ?= y
 
+# Linux 6.8 writes external-module objects under M=. Keep directories real
+# and link individual inputs so nested objects never land in the source tree.
+source_dirs := src src/ftl nvmev dsa
+sources := $(wildcard $(addsuffix /*.c,$(source_dirs)))
+inputs := Kbuild $(sources) $(wildcard $(addsuffix /*.h,$(source_dirs)))
+module_dir := $(CURDIR)/build
+
+.DEFAULT_GOAL := default
+.PHONY: default install clean
+ifeq ($(SWARMIO_STAGED),1)
+# The baseline experiment runner already exports a private build tree.
+module_dir := $(CURDIR)
+else
+default: $(addprefix build/,$(inputs))
+
+$(addprefix build/,$(inputs)): build/%: % | prepare-build
+	@ln -s "$(abspath $<)" "$@"
+endif
+
+.PHONY: prepare-build check-build-dirs
+check-build-dirs:
+	@for dir in build $(addprefix build/,$(source_dirs)); do \
+		if test -L "$$dir"; then echo "Unexpected symlink: $$dir" >&2; exit 1; fi; \
+	done
+
+prepare-build: check-build-dirs
+	@mkdir -p $(addprefix build/,$(source_dirs))
+
 default:
-	$(MAKE) -C $(KERNELDIR) M=$(PWD) \
+	$(MAKE) -C $(KERNELDIR) M=$(module_dir) \
 			NR_MAX_IO_QUEUE=$(max_queues) \
 			NR_MAX_FETCH_SQE=$(max_fetch_sqes) \
 			NR_WORKER_QUEUE_SIZE=$(worker_queue_size) \
@@ -41,14 +68,24 @@ default:
 
 install: default
 	@mkdir -p $(MODDIR)
-	cp swarmio.ko $(MODDIR)/swarmio.ko
+	cp $(module_dir)/swarmio.ko $(MODDIR)/swarmio.ko
 	depmod -a
 
-.PHONY: clean
-clean:
-	   $(MAKE) -C $(KERNELDIR) M=$(PWD) clean
-	   rm -f cscope.out tags swarmio.S
-	   rm -f $(MODDIR)/swarmio.ko
+# Also clean artifacts from pre-build/ versions, without running kernel
+# clean over the whole repository (which contains independently built BaM).
+objects := $(sources:.c=.o) swarmio.o swarmio.mod.o
+outputs := $(objects) swarmio.ko swarmio.mod swarmio.mod.c Module.symvers modules.order swarmio.S
+generated := $(outputs) $(foreach f,$(outputs),$(dir $(f)).$(notdir $(f)).cmd) \
+             $(foreach f,$(objects),$(dir $(f)).$(notdir $(f)).d)
+clean: check-build-dirs
+	@rm -f $(generated)
+	@if test -L build/Kbuild; then \
+		rm -f $(addprefix build/,$(generated)) || exit 1; \
+		for f in $(addprefix build/,$(inputs)); do \
+			if test -L "$$f"; then rm -f "$$f" || exit 1; fi; \
+		done; \
+		rmdir build/src/ftl build/src build/nvmev build/dsa build 2>/dev/null || :; \
+	fi
 
 .PHONY: cscope
 cscope:
@@ -64,4 +101,4 @@ format:
 
 .PHONY: dis
 dis:
-	objdump -d -S swarmio.ko > swarmio.S
+	objdump -d -S $(module_dir)/swarmio.ko > $(module_dir)/swarmio.S

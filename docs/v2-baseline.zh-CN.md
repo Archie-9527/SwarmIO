@@ -60,7 +60,7 @@ bash scripts/build_bam.sh --clean
 ```
 
 上述命令沿用作者的 build/load/run 脚本。需要 GNU getopt、coreutils、bc、numactl、make、CMake、CUDA、匹配 Linux 6.8 的完整 IDXD 私有头及导出符号；公用 kernel headers 不一定包含 IDXD 私有头。
-完整编译后检查 `modinfo swarmio.ko`、`bam/Release/module/libnvm.ko` 的 vermagic 与实际依赖。
+完整编译后检查 `modinfo build/swarmio.ko`、`bam/Release/module/libnvm.ko` 的 vermagic 与实际依赖。
 IDXD 私有接口没有稳定 ABI，源码版本和目标发行版必须匹配；本地源码检查不能代替这一步。
 
 ## 4. 两个候选配置与手工运行

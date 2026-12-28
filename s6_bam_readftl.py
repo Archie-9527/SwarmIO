@@ -77,7 +77,7 @@ def snapshot(folder, args):
     lines = [f"{k}={v}" for k,v in info.items()]
     lines.extend(dsa_info(info))
     for name in ("main", "worker", "dispatcher"):
-        f = ROOT / "src" / f".{name}.o.cmd"
+        f = ROOT / "build" / "src" / f".{name}.o.cmd"
         if f.is_file():
             flags = sorted(set(re.findall(r"-DCONFIG_SWARMIO_\w+", f.read_text(errors="replace"))))
             lines.append(f"local_build_{name}=" + " ".join(flags))

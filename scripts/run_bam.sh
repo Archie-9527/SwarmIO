@@ -75,7 +75,7 @@ OUTDIR=results/bam/trace
 mkdir -p $OUTDIR
 
 type=$(basename $config_file | sed 's/\.[^.]*$//')
-if grep -q CONFIG_SWARMIO_PROFILE_REQ .main.o.cmd; then
+if grep -q CONFIG_SWARMIO_PROFILE_REQ build/src/.main.o.cmd; then
     show_breakdown=1
     csv_header="block_size,num_queueus,num_gpu_threads,ssd_type,target(us),disp(us),wait_issue(us),copy(us),wait_cpl(us),fill_cpl(us),error(us),MIOPS,slat(us),clat(us)"
 else

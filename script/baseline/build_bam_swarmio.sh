@@ -111,7 +111,7 @@ swarmio_flags=(
     use_disp_dma=y use_worker_dma=y
 )
 run make -j"$jobs" "${swarmio_flags[@]}"
-run modinfo -F vermagic swarmio.ko
+run modinfo -F vermagic build/swarmio.ko
 
 bam_build="$root_dir/bam/build-app-stack/$kernel_release-sm$cuda_arch"
 # Pin both CMake CUDA and legacy FindCUDA paths to the same toolkit.
@@ -133,7 +133,7 @@ if (( ! dry_run )); then
     # A successful module build without GPU pin support cannot serve BaM GPU I/O.
     modinfo -F depends bam/Release/module/libnvm.ko | tr ',' '\n' | \
         grep -qx nvidia || die 'libnvm.ko lacks the NVIDIA dependency; do not use this build for GPU I/O.'
-    for module in swarmio.ko bam/Release/module/libnvm.ko; do
+    for module in build/swarmio.ko bam/Release/module/libnvm.ko; do
         vermagic="$(modinfo -F vermagic "$module")"
         [[ "${vermagic%% *}" == "$kernel_release" ]] || die "Kernel version mismatch: $module"
         readelf -n "$module"
@@ -149,7 +149,7 @@ if (( dry_run )); then
 else
     printf '\nBuilt one common single-/dual-DSA stack. No modules loaded; no benchmarks run.\n'
 fi
-printf 'SwarmIO: swarmio.ko\nBaM: bam/Release/module/libnvm.ko\n'
+printf 'SwarmIO: build/swarmio.ko\nBaM: bam/Release/module/libnvm.ko\n'
 printf 'BaM benchmark: bam/Release/bin/nvm-block-bench\n'
 if (( ! install_swarmio )); then
     printf 'SwarmIO was not installed. Use --install before scripts/load.sh.\n'

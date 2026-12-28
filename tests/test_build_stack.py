@@ -3,6 +3,7 @@ import configparser
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,57 @@ SCRIPT = ROOT / 'script/baseline/build_bam_swarmio.sh'
 
 
 class BuildStackTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('make'), 'make unavailable')
+    def test_module_outputs_install_and_clean(self):
+        # Emulate Linux 6.8 Kbuild, which writes all outputs underneath M.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for file in ('Makefile', 'Kbuild'):
+                shutil.copy2(ROOT / file, root)
+            for folder in ('src', 'nvmev', 'dsa'):
+                shutil.copytree(ROOT / folder, root / folder,
+                                ignore=shutil.ignore_patterns('*.o', '*.cmd', '*.d'))
+            kernel = root / 'kernel'
+            kernel.mkdir()
+            (kernel / 'Makefile').write_text(
+                'src := $(M)\ninclude $(M)/Kbuild\n'
+                'modules:\n'
+                '\t@test -f $(M)/src/ftl/profile.h\n'
+                '\t@for obj in $(swarmio-objs); do test -f $(M)/$${obj%.o}.c || exit 1; '
+                'touch $(M)/$$obj; done\n'
+                '\t@touch $(M)/src/.main.o.cmd $(M)/src/ftl/.model.o.cmd $(M)/Module.symvers\n'
+                '\t@cat $(M)/src/main.c > $(M)/swarmio.ko\n')
+            (root / 'depmod').write_text('#!/bin/sh\nexit 0\n')
+            (root / 'depmod').chmod(0o755)
+
+            def make(*args):
+                subprocess.run(['make', '-s', '-j4', f'KERNELDIR={kernel}',
+                                f'MODDIR={root}/installed', *args], cwd=root, check=True,
+                               env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']))
+
+            make()
+            build = root / 'build'
+            for file in ('src/main.o', 'src/.main.o.cmd', 'src/ftl/model.o',
+                         'nvmev/pci.o', 'dsa/batch.o', 'Module.symvers', 'swarmio.ko'):
+                self.assertTrue((build / file).is_file(), file)
+                self.assertFalse((root / file).exists(), file)
+            (root / 'src/main.c').write_text('second build')
+            make('install')
+            installed = root / 'installed/swarmio.ko'
+            self.assertEqual(installed.read_text(), 'second build')
+            legacy = ['swarmio.ko', '.swarmio.ko.cmd', 'src/ftl/.model.o.cmd', 'src/main.o']
+            for file in legacy:
+                (root / file).touch()
+            (root / 'bam').mkdir()
+            (root / 'bam/libnvm.ko').touch()
+            make('clean')
+            self.assertFalse(build.exists())
+            self.assertFalse(any((root / file).exists() for file in legacy))
+            self.assertTrue((root / 'bam/libnvm.ko').is_file())
+            self.assertEqual(installed.read_text(), 'second build')
+            make('SWARMIO_STAGED=1')
+            self.assertEqual((root / 'swarmio.ko').read_text(), 'second build')
+
     def test_plan_matches_both_baseline_build_sections(self):
         result = subprocess.run(['bash', str(SCRIPT), '--dry-run', '--install'],
                                 cwd=ROOT, text=True, capture_output=True, check=True)

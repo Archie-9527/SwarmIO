@@ -36,7 +36,7 @@ def headers(root=ROOT):
     explicit = os.environ.get('IDXD_INCLUDE')
     candidates = [Path(explicit)] if explicit else []
     if not explicit:
-        for folder in ('dsa', 'src'):
+        for folder in ('build/dsa', 'build/src', 'dsa', 'src'):
             for command in sorted((root / folder).glob('.*.o.cmd')):
                 for include in re.findall(r'(?:^|\s)-I([^\s\\]+)', command.read_text()):
                     p = Path(include.strip('"\''))
@@ -178,7 +178,7 @@ def instrument(build):
 def compile_module(build, include, contiguous, log):
     flags = FLAGS | {'use_cont_qid': 'y' if contiguous else 'n'}
     command = ['make', '-C', str(build), '-j8', f'KERNELDIR=/lib/modules/{os.uname().release}/build',
-               'CC=gcc-12', f'IDXD_INCLUDE={include}', *(f'{k}={v}' for k, v in flags.items())]
+               'SWARMIO_STAGED=1', 'CC=gcc-12', f'IDXD_INCLUDE={include}', *(f'{k}={v}' for k, v in flags.items())]
     with log.open('w') as file:
         subprocess.run(command, stdout=file, stderr=subprocess.STDOUT, check=True)
     (build.parent / 'build.json').write_text(json.dumps({

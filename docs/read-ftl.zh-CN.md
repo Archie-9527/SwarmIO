@@ -23,10 +23,15 @@
 export KERNELDIR=/lib/modules/$(uname -r)/build
 export IDXD_INCLUDE=/path/to/matching-linux-6.8/drivers/dma/idxd
 bash scripts/build.sh -i configs/read-ftl.conf --clean
+modinfo -F vermagic ./build/swarmio.ko
 bash scripts/load.sh -i configs/read-ftl.conf
 cat /sys/module/swarmio/parameters/model_type
 cat /proc/swarmio/read_ftl
 ```
+
+普通构建在仓库的 `build/` 下生成 `swarmio.ko`、`Module.symvers`、`modules.order` 和各子目录的对象及命令文件，例如 `build/src/ftl/model.o`、`build/src/.main.o.cmd`。其中的源码和头文件是符号链接。构建脚本仍会安装模块，加载脚本继续使用系统中的 `swarmio`。
+
+首次切换建议加 `--clean`，同时清理旧版在仓库根目录和源码目录中留下的 SwarmIO 编译文件。仅需清理时运行 `sudo make clean`。清理保留已安装的模块和 BaM 的独立构建目录。已加载的模块需要正常排空、卸载并重新加载才能切换版本。
 
 仅使用 Linux NVMe 驱动时，停止读请求并卸载后可切回基线。
 

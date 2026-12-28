@@ -157,6 +157,11 @@ Build SwarmIO with the provided helper script (`--clean` ensures a clean build):
 $ scripts/build.sh -i configs/defconfig.conf --clean
 ```
 
+The module and intermediate files go under `build/`. The script installs
+`build/swarmio.ko` for `modprobe`. Run `sudo make clean` to remove local
+SwarmIO build products, including files from older in-tree builds. This
+keeps the installed module and BaM builds intact.
+
 You can also override selected build parameters from the configuration
 file on the command line:
 

@@ -54,7 +54,7 @@ sudo env \
 
 | 路径 | 内容 |
 |---|---|
-| `swarmio.ko` | 两种 DSA 配置共用的 SwarmIO 模块 |
+| `build/swarmio.ko` | 两种 DSA 配置共用的 SwarmIO 模块 |
 | `bam/Release/module/libnvm.ko` | 支持 NVIDIA GPU 映射的 BaM 模块 |
 | `bam/Release/bin/nvm-block-bench` | 原始 BaM benchmark，仅编译，不运行 |
 | `bam/build-app-stack/<内核>-sm120/` | 独立 CMake 构建目录，不复用旧 `bam/build` 缓存 |
