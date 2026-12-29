@@ -5,6 +5,7 @@
 #include "read_ftl.h"
 #include "model.h"
 #include "profile.h"
+#include "event.h"
 #include "dispatcher.h"
 #include "nvmev/nvme_vdev.h"
 
@@ -59,12 +60,85 @@ GEOMETRY_PARAM(enable_page_coalescing, bool);
 GEOMETRY_PARAM(enable_page_buffer, bool);
 GEOMETRY_PARAM(enable_inflight_merge, bool);
 
+static struct rftl_options options = RFTL_OPTIONS_DEFAULT;
+#define EVENT_STRING(key, value) \
+	static char key[24] = value; \
+	module_param_string(key, key, sizeof(key), 0444)
+#define EVENT_PARAM(field, type) module_param_named(field, options.field, type, 0444)
+EVENT_STRING(ftl_timing_engine, "legacy");
+EVENT_STRING(channel_schedule_policy, "fcfs");
+EVENT_STRING(dram_cache_policy, "lru");
+EVENT_STRING(dram_cache_fill_policy, "sector");
+EVENT_STRING(l2p_cache_policy, "lru");
+EVENT_STRING(l2p_miss_model, "fixed");
+EVENT_STRING(ftl_metadata_backend, "system_ram");
+EVENT_PARAM(enable_channel_backfill, bool);
+EVENT_PARAM(enable_pending_merge, bool);
+EVENT_PARAM(enable_output_coalescing, bool);
+EVENT_PARAM(enable_nand_pipeline, bool);
+EVENT_PARAM(page_buffer_slots, uint);
+EVENT_PARAM(nand_command_ns, uint);
+EVENT_PARAM(event_pool_entries, uint);
+EVENT_PARAM(enable_dram_cache, bool);
+EVENT_PARAM(dram_cache_capacity_mb, uint);
+EVENT_PARAM(dram_cache_line_bytes, uint);
+EVENT_PARAM(dram_cache_ways, uint);
+EVENT_PARAM(dram_cache_hit_ns, uint);
+EVENT_PARAM(enable_dram_fill_merge, bool);
+EVENT_PARAM(enable_l2p_cache, bool);
+EVENT_PARAM(l2p_cache_capacity_kb, uint);
+EVENT_PARAM(l2p_cache_line_bytes, uint);
+EVENT_PARAM(l2p_cache_ways, uint);
+EVENT_PARAM(l2p_cache_hit_ns, uint);
+EVENT_PARAM(l2p_cache_miss_penalty_ns, uint);
+EVENT_PARAM(enable_dram_timing, bool);
+EVENT_PARAM(enable_dram_contention, bool);
+EVENT_PARAM(dram_read_latency_ns, uint);
+EVENT_PARAM(dram_write_latency_ns, uint);
+EVENT_PARAM(dram_bandwidth_bytes_per_sec, ullong);
+
+static int parse_replace(const char *name, enum rftl_replace *policy)
+{
+	if (!strcmp(name, "lru"))
+		*policy = RFTL_LRU;
+	else if (!strcmp(name, "fifo"))
+		*policy = RFTL_FIFO;
+	else if (!strcmp(name, "random"))
+		*policy = RFTL_RANDOM_WAY;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+static int parse_event_options(void)
+{
+	options.event_driven = !strcmp(ftl_timing_engine, "event_driven");
+	options.ready_first = !strcmp(channel_schedule_policy, "ready_first");
+	options.reserved = !strcmp(ftl_metadata_backend, "reserved_memory");
+	if ((!options.event_driven && strcmp(ftl_timing_engine, "legacy")) ||
+	    (!options.ready_first && strcmp(channel_schedule_policy, "fcfs")) ||
+	    (!options.reserved && strcmp(ftl_metadata_backend, "system_ram")) ||
+	    strcmp(l2p_miss_model, "fixed") ||
+	    parse_replace(dram_cache_policy, &options.data_policy) ||
+	    parse_replace(l2p_cache_policy, &options.map_policy))
+		return -EINVAL;
+	if (!strcmp(dram_cache_fill_policy, "sector"))
+		options.fill = RFTL_SECTORS;
+	else if (!strcmp(dram_cache_fill_policy, "logical_page"))
+		options.fill = RFTL_LOGICAL;
+	else if (!strcmp(dram_cache_fill_policy, "physical_page"))
+		options.fill = RFTL_PHYSICAL;
+	else
+		return -EINVAL;
+	return 0;
+}
+
 int read_ftl_configure(struct swarmio_cfg *cfg, bool *enabled)
 {
 	*enabled = false;
 	if (!strcmp(model_type, "simple") || !strcmp(model_type, "simple_timing_model"))
 		return 0;
-	if (strcmp(model_type, "read_ftl") ||
+	if (strcmp(model_type, "read_ftl") || parse_event_options() ||
 	    rftl_parse_mapping(mapping_policy, mapping_mode, &geometry.layout, &table_mapping) ||
 	    (strcmp(preload, "existing") && strcmp(preload, "pattern")))
 		return -EINVAL;
@@ -128,6 +202,11 @@ static void schedule_reads(struct read_ftl *ftl, u32 id, struct nvme_command *cm
 		struct nvme_command *cmd = &cmds[i];
 
 		statuses[i] = read_status(ftl, cmd);
+		if (ftl->engine) {
+			/* Preserve arrival until a persistent worker slot is available. */
+			targets[i] = arrival;
+			continue;
+		}
 		if (statuses[i] || cmd->common.opcode == nvme_cmd_flush) {
 			rftl_finish(ftl, id, arrival);
 			targets[i] = arrival;
@@ -136,7 +215,8 @@ static void schedule_reads(struct read_ftl *ftl, u32 id, struct nvme_command *cm
 		rftl_add(ftl, id, le64_to_cpu(cmd->rw.slba),
 			 (le16_to_cpu(cmd->rw.length) + 1) * LBA_SIZE, arrival, &targets[i]);
 	}
-	rftl_finish(ftl, id, arrival);
+	if (!ftl->engine)
+		rftl_finish(ftl, id, arrival);
 }
 
 static void schedule_profiled(struct read_ftl *ftl, struct swarmio_dispatcher *dispatcher,
@@ -192,6 +272,8 @@ static void read_batch(struct swarmio_nvme_ns *ns, struct nvme_command *cmds,
 int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 {
 	struct read_ftl *ftl = kzalloc(sizeof(*ftl), GFP_KERNEL);
+	const struct swarmio_cfg *cfg = &dev->config;
+	u64 start = 0, space = 0;
 	int ret;
 
 	BUILD_BUG_ON(LBA_SIZE != RFTL_SECTOR || (4096U << MDTS) != RFTL_MAX_IO);
@@ -202,6 +284,20 @@ int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 	if (ret) {
 		SWARMIO_ERROR("read_ftl initialization failed (%d), storage=%lu bytes\n",
 			      ret, dev->config.storage_size);
+		kfree(ftl);
+		return ret;
+	}
+	if (options.reserved && cfg->storage_start > cfg->cmd_buffer_start &&
+	    cfg->cmd_buffer_size < cfg->storage_start - cfg->cmd_buffer_start) {
+		/* Reserve only the aligned tail after all SQ buffers. */
+		space = round_down(cfg->storage_start - cfg->cmd_buffer_start -
+				   cfg->cmd_buffer_size, PAGE_SIZE);
+		start = cfg->storage_start - space;
+	}
+	ret = rftl_event_init(ftl, &options, start, space);
+	if (ret) {
+		SWARMIO_ERROR("invalid FTL engine/cache settings or insufficient metadata space (%d)\n", ret);
+		rftl_destroy(ftl);
 		kfree(ftl);
 		return ret;
 	}
@@ -276,6 +372,53 @@ static void show_profile(struct seq_file *out, struct rftl_profile *p)
 	kfree(h);
 }
 
+static void show_events(struct seq_file *out, struct read_ftl *ftl)
+{
+	struct rftl_event_stats s;
+	const struct rftl_options *o = &options;
+
+	seq_printf(out, "ftl_timing_engine=%s\n", ftl->engine ? "event_driven" : "legacy");
+	if (!ftl->engine)
+		return;
+	rftl_event_snapshot(ftl, &s);
+	seq_printf(out, "channel_schedule_policy=%s enable_channel_backfill=%u enable_pending_merge=%u "
+		   "enable_output_coalescing=%u enable_nand_pipeline=%u page_buffer_slots=%u "
+		   "nand_command_ns=%u event_pool_entries=%u ftl_metadata_backend=%s\n",
+		   channel_schedule_policy, o->enable_channel_backfill, o->enable_pending_merge,
+		   o->enable_output_coalescing, o->enable_nand_pipeline, o->page_buffer_slots,
+		   o->nand_command_ns, o->event_pool_entries, ftl_metadata_backend);
+	seq_printf(out, "enable_dram_cache=%u dram_cache_capacity_mb=%u dram_cache_line_bytes=%u "
+		   "dram_cache_ways=%u dram_cache_policy=%s dram_cache_fill_policy=%s "
+		   "dram_cache_hit_ns=%u enable_dram_fill_merge=%u\n",
+		   o->enable_dram_cache, o->dram_cache_capacity_mb, o->dram_cache_line_bytes,
+		   o->dram_cache_ways, dram_cache_policy, dram_cache_fill_policy,
+		   o->dram_cache_hit_ns, o->enable_dram_fill_merge);
+	seq_printf(out, "enable_l2p_cache=%u l2p_cache_capacity_kb=%u l2p_cache_line_bytes=%u "
+		   "l2p_cache_ways=%u l2p_cache_policy=%s l2p_miss_model=fixed "
+		   "l2p_cache_hit_ns=%u l2p_cache_miss_penalty_ns=%u\n",
+		   o->enable_l2p_cache, o->l2p_cache_capacity_kb, o->l2p_cache_line_bytes,
+		   o->l2p_cache_ways, l2p_cache_policy, o->l2p_cache_hit_ns, o->l2p_cache_miss_penalty_ns);
+	seq_printf(out, "enable_dram_timing=%u enable_dram_contention=%u dram_read_latency_ns=%u "
+		   "dram_write_latency_ns=%u dram_bandwidth_bytes_per_sec=%llu\n",
+		   o->enable_dram_timing, o->enable_dram_contention, o->dram_read_latency_ns,
+		   o->dram_write_latency_ns, o->dram_bandwidth_bytes_per_sec);
+	seq_printf(out, "pending=%llu peak_pending=%llu active=%llu peak_active=%llu metadata_bytes=%llu\n",
+		   s.pending, s.peak_pending, s.active, s.peak_active, s.metadata_bytes);
+	seq_printf(out, "submitted=%llu completed=%llu retries=%llu late_admissions=%llu events=%llu "
+		   "pending_wait_ns=%llu batch_merges=%llu pending_merges=%llu output_merges=%llu "
+		   "backfills=%llu bypasses=%llu pipeline_reads=%llu overlap_ns=%llu "
+		   "command_ns=%llu buffer_evictions=%llu\n",
+		   s.submitted, s.completed, s.retries, s.late_admissions, s.events, s.pending_wait_ns,
+		   s.batch_merges, s.pending_merges, s.output_merges, s.backfills, s.bypasses,
+		   s.pipeline_reads, s.overlap_ns, s.command_ns, s.buffer_evictions);
+	seq_printf(out, "data_hits=%llu data_misses=%llu data_evictions=%llu fill_merges=%llu "
+		   "fill_bytes=%llu map_hits=%llu map_misses=%llu map_evictions=%llu map_penalty_ns=%llu "
+		   "dram_read_bytes=%llu dram_write_bytes=%llu dram_wait_ns=%llu dram_busy_ns=%llu\n",
+		   s.data_hits, s.data_misses, s.data_evictions, s.fill_merges, s.fill_bytes,
+		   s.map_hits, s.map_misses, s.map_evictions, s.map_penalty_ns,
+		   s.dram_read_bytes, s.dram_write_bytes, s.dram_wait_ns, s.dram_busy_ns);
+}
+
 void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 {
 	const struct rftl_geometry *g = &ftl->g;
@@ -311,10 +454,11 @@ void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 	for (i = 0; i < g->num_channels; i++) {
 		struct rftl_channel *ch = &ftl->channels[i];
 		struct rftl_stats s;
+		spinlock_t *lock = ftl->engine ? &ftl->pcie_lock : &ch->lock;
 
-		spin_lock(&ch->lock);
+		spin_lock(lock);
 		s = ch->stats;
-		spin_unlock(&ch->lock);
+		spin_unlock(lock);
 		seq_printf(out, "channel=%u groups=%llu array_reads=%llu output_bytes=%llu "
 			   "requested_bytes=%llu channel_busy_ns=%llu array_busy_ns=%llu "
 			   "lun_wait_ns=%llu channel_wait_ns=%llu hits=%llu inflight=%llu\n",
@@ -350,5 +494,6 @@ void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 		   total.misses * g->flash_page_bytes, total.requested_bytes,
 		   total.array_busy_ns, total.channel_busy_ns, total.lun_wait_ns,
 		   total.channel_wait_ns, busy, wait_ns, latency, peak);
+	show_events(out, ftl);
 	show_profile(out, ftl->profile);
 }

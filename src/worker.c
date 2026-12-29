@@ -15,6 +15,7 @@
 #include <linux/sched/clock.h>
 
 #include "committer.h"
+#include "ftl/event.h"
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
 #include "ftl/profile.h"
 #endif
@@ -201,6 +202,15 @@ static inline void __swarmio_mark_copied(struct swarmio_io_work *w)
 #endif
 }
 
+/* Both the DMA callback and the polling loop can publish a CQE. A zero
+ * target in event mode still belongs to the scheduler, even after DMA. */
+static inline bool __swarmio_target_ready(struct swarmio_io_work *w)
+{
+	struct read_ftl *ftl = vdev->ns[0].ftl;
+
+	return !ftl || !ftl->engine || smp_load_acquire(&w->nsecs_target);
+}
+
 #ifdef CONFIG_SWARMIO_DMA_WORKER
 /**
  * @brief 回收 DSA 描述符时由 worker 调用，通知对应工作项数据已就绪。
@@ -216,7 +226,8 @@ static inline void __swarmio_dma_cb(void *data)
 
 	__swarmio_mark_copied(w);
 #ifndef CONFIG_SWARMIO_COMMIT
-	__swarmio_complete(w);
+	if (__swarmio_target_ready(w))
+		__swarmio_complete(w);
 #endif
 }
 #endif
@@ -543,6 +554,11 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 			i = 0;
 	} while (i != local_queue_tail && issued_count < max_count);
 
+	/* Poll even if no further SQ entries arrive. Model progress is
+	 * independent of the order in which DMA callbacks fire. */
+	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
+		rftl_advance(vdev->ns[0].ftl, ktime_get_ns());
+
 	/* loop2: completion */
 	i = local_queue->head;
 	new_local_queue_head = i;
@@ -550,7 +566,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 		w = local_queue->works + i;
 
 		/* complete */
-		if (w->is_copied && !w->is_completed) {
+		if (w->is_copied && !w->is_completed && __swarmio_target_ready(w)) {
 #ifdef CONFIG_SWARMIO_COMMIT
 			int old_commit_q_tail;
 			int new_commit_q_tail;

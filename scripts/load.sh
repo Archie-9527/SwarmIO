@@ -101,6 +101,17 @@ parse_config() {
                 preload|valid_bytes|num_channels|luns_per_channel|planes_per_lun|\
                 blocks_per_plane|flash_pages_per_block|logical_page_bytes|flash_page_bytes|\
                 nand_read_ns|controller_and_mapping_ns|channel_bytes_per_sec|pcie_bytes_per_sec|\
+                ftl_timing_engine|channel_schedule_policy|enable_channel_backfill|\
+                enable_pending_merge|enable_output_coalescing|enable_nand_pipeline|\
+                page_buffer_slots|nand_command_ns|event_pool_entries|\
+                enable_dram_cache|dram_cache_capacity_mb|dram_cache_line_bytes|\
+                dram_cache_ways|dram_cache_policy|dram_cache_fill_policy|\
+                dram_cache_hit_ns|enable_dram_fill_merge|enable_l2p_cache|\
+                l2p_cache_capacity_kb|l2p_cache_line_bytes|l2p_cache_ways|\
+                l2p_cache_policy|l2p_miss_model|l2p_cache_hit_ns|\
+                l2p_cache_miss_penalty_ns|enable_dram_timing|enable_dram_contention|\
+                dram_read_latency_ns|dram_write_latency_ns|dram_bandwidth_bytes_per_sec|\
+                ftl_metadata_backend|\
                 enable_page_coalescing|enable_page_buffer|enable_inflight_merge)
                     ftl_args+=("$k=$v") ;;
                 target_latency)       target_latency="$v" ;;

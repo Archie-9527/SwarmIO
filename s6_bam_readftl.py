@@ -151,9 +151,9 @@ def find_ctrl():
             return node
     return None
 
-def plan(size, valid, hot):
+def plan(size, valid, hot, working_mib=128):
     # Reserve the final partial transfer for an unaligned random starting LBA.
-    window = min(128*MIB, valid - 4096 + 512)
+    window = min(working_mib*MIB, valid - 4096 + 512)
     blocks = 1 if hot else (window // 4096 * 4096) // size
     require(blocks > 0 and blocks * size + size - 512 <= valid,
             "有效前缀不足以覆盖随机读范围，请核对 valid_bytes。")
@@ -166,6 +166,9 @@ def counters(before, after, n, size, extra):
         detail = next((x for x in snap.splitlines() if x.startswith("array_bytes=")), "")
         totals.update({k: int(v) for k, v in fields(detail).items()
                        if k != "max_model_latency_ns"})
+        for line in snap.splitlines():
+            if line.startswith(("submitted=", "data_hits=")):
+                totals.update({k: int(v) for k, v in fields(line).items()})
         return totals
 
     cfg = fields(" ".join(after.splitlines()))
@@ -179,13 +182,20 @@ def counters(before, after, n, size, extra):
     else:
         raise ValueError("host_reads 与主读和补充读不匹配，请检查并发访问或复位。")
     requested = s.get("requested_bytes", s["channel_bytes"])
+    # A warm data cache may bypass the medium completely. Whole-page fills
+    # can output more than one aligned unit per host sector.
+    cached = cfg.get("enable_dram_cache") == "1"
+    amplification = int(cfg["flash_page_bytes"]) if cached else unit
     require(all(v >= 0 for v in s.values()) and 0 <= extra <= n and
             s["host_bytes"] == n * size + extra * 512 and
             s["groups"] == s["array_reads"] + s["hits"] + s["inflight"] and
-            0 < s["groups"] <= s["fragments"] and
-            0 < requested <= s["host_bytes"] and unit >= 512 and
+            0 <= s["groups"] <= s["fragments"] and
+            (s["groups"] > 0 or (cached and requested == s["channel_bytes"] == 0 and
+                                  s.get("data_hits", 0) > 0)) and
+            0 <= requested <= s["host_bytes"] and unit >= 512 and
             s["channel_bytes"] % unit == 0 and
-            requested <= s["channel_bytes"] <= (requested // 512) * unit,
+            requested <= s["channel_bytes"] <= (requested // 512) * amplification and
+            (not s["groups"] or requested > 0) and s.get("completed", s["host_reads"]) == s["host_reads"],
             "FTL 统计与请求不一致，请检查本轮快照和日志。")
     s["channel_read_amp"] = s["channel_bytes"] / s["host_bytes"]
     if "array_bytes" in s:
@@ -197,7 +207,7 @@ def run_one(folder, args, ctrl, valid, size, threads, queues, reqs, iteration):
     require(ctrl == find_ctrl(), "设备绑定已变化，停止测试。")
     if args.require_dsa:
         require_dma(runtime())
-    blocks = plan(size, valid, args.action == "hot")
+    blocks = plan(size, valid, args.action == "hot", args.working_mib)
     pages = max(threads, 64*MIB // size)
     p = folder / f"{size}B-t{threads}-q{queues}-r{iteration}"
     p.mkdir()
@@ -230,22 +240,28 @@ def run_one(folder, args, ctrl, valid, size, threads, queues, reqs, iteration):
     us, rate, extra = benchmark_result(p/"bam.log", "author", queues, 512, n)
     s, mode = counters(before, after, n, size, extra)
     print(f"主读 {n}，额外读 {extra}，{rate/1e6:.4f} MIOPS，统计方式 {mode}，{s}", flush=True)
+    config = {}
+    for line in after.splitlines():
+        if line.startswith(("model_type=", "mapping_mode=", "num_channels=", "nand_read_ns=",
+                            "enable_page_coalescing=", "ftl_timing_engine=", "channel_schedule_policy=",
+                            "enable_dram_cache=", "enable_l2p_cache=", "enable_dram_timing=",
+                            "stats_sample_rate=", "pending=")):
+            config.update(fields(line))
     return dict(io_bytes=size, threads=threads, qps=queues, repeat=iteration, working_bytes=blocks*size,
                 main_ops=n, extra=extra, elapsed_us=us, main_miops=rate/1e6, nvme_miops=(n+extra)/us,
-                counter_mode=mode, **{k: v for k, v in fields(" ".join(after.splitlines())).items()
-                                      if k in ("mapping_policy", "mapping_mode", "mapping_seed",
-                                               "nand_output_granularity_bytes", "stats_sample_rate")}, **s)
+                counter_mode=mode, **config, **s)
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=["diagnose", "check", "bind", "smoke", "hot", "sweep", "probe"])
     cli.add_argument("--kernel-log", action="store_true", help="用 sudo dmesg 保存过滤后的内核日志")
     cli.add_argument("--require-dsa", action="store_true", help="仅在 Dispatcher 和 Worker 均启用 DMA 时继续绑定或测试")
+    cli.add_argument("--working-mib", type=int, default=128, help="随机读工作集上限，自动受 valid_bytes 限制")
     cli.add_argument("--gpu", type=int, default=0)
     cli.add_argument("--qps", type=int, default=64, choices=[8,16,32,64,128,256], help="sweep / probe")
     cli.add_argument("--repeat", type=int, default=3, help="sweep only")
     args = cli.parse_args()
-    require(args.gpu >= 0 and args.repeat > 0, "GPU 编号或重复次数无效。")
+    require(args.gpu >= 0 and args.repeat > 0 and args.working_mib > 0, "GPU 编号或重复次数无效。")
     folder = ROOT / "results/readftl-s6" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f")+"-"+args.action)
     if args.action == "diagnose":
         print(folder, flush=True)

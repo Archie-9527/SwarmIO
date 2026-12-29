@@ -125,6 +125,9 @@ typedef uint32_t u32;
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #define ktime_get_ns() (1ULL)
 #define swarmio_trace_sqe(...) ((void)0)
+static int batch_locked;
+#define rftl_batch_lock(f) do { assert(!batch_locked); batch_locked = 1; } while (0)
+#define rftl_batch_unlock(f) do { assert(batch_locked); batch_locked = 0; } while (0)
 struct nvme_command { struct { u32 nsid; } common; };
 struct swarmio_dispatcher;
 struct swarmio_nvme_ns {

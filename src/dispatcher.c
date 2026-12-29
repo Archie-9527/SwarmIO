@@ -17,6 +17,7 @@
 #include "committer.h"
 #include "dispatcher.h"
 #include "ftl/read_ftl.h"
+#include "ftl/event.h"
 #include "nvmev/admin.h"
 #include "nvmev/nvme_vdev.h"
 #include "nvmev/pci.h"
@@ -1020,6 +1021,26 @@ static bool __dispatch_sq_entry(int sqid, int sq_entry, size_t *io_size,
 	w->nsecs_target = sched_info.nsecs_target;
 	w->cqe.status = cpu_to_le16(sched_info.status << 1);
 #endif
+	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine) {
+		struct read_ftl *ftl = vdev->ns[0].ftl;
+		bool admitted = true;
+
+#ifndef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
+		rftl_batch_lock(ftl);
+#endif
+		if (w->cqe.status || cmd->common.opcode == nvme_cmd_flush)
+			rftl_barrier_locked(ftl);
+		else
+			admitted = rftl_submit_locked(ftl, dispatcher->id,
+					le64_to_cpu(cmd->rw.slba),
+					(le16_to_cpu(cmd->rw.length) + 1) * LBA_SIZE,
+					w->nsecs_target, &w->nsecs_target);
+#ifndef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
+		rftl_batch_unlock(ftl);
+#endif
+		if (!admitted)
+			return false; /* No admission, retry the same SQ slot. */
+	}
 	w->is_internal = false;
 	w->is_issued = false;
 	w->is_copied = false;
@@ -1035,8 +1056,9 @@ static bool __dispatch_sq_entry(int sqid, int sq_entry, size_t *io_size,
 #ifdef CONFIG_SWARMIO_PROFILE_REQ
 	unsigned long long curr_nsecs = ktime_get_ns();
 	w->nsecs_enqueued = curr_nsecs;
-	__set_stats_add(&dispatcher->stats_target, w->nsecs_target,
-			w->nsecs_start);
+	if (!vdev->ns[0].ftl || !vdev->ns[0].ftl->engine)
+		__set_stats_add(&dispatcher->stats_target, w->nsecs_target,
+				w->nsecs_start);
 	__set_stats_add(&dispatcher->stats_dispatch, curr_nsecs,
 			w->nsecs_start);
 #endif
@@ -1211,6 +1233,9 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 
 	num_proc = min(num_proc, NR_MAX_FETCH_SQE);
 #endif
+#ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
+	rftl_batch_lock(vdev->ns[0].ftl);
+#endif
 	for (seq = 0; seq < num_proc; seq++) {
 		size_t io_size;
 		if (!__dispatch_sq_entry(sqid, sq_entry, &io_size, dispatcher))
@@ -1221,6 +1246,9 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 		}
 	}
 
+#ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
+	rftl_batch_unlock(vdev->ns[0].ftl);
+#endif
 	latest_db = (old_db + seq) % sq->queue_size;
 
 	return latest_db;

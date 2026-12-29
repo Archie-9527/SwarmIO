@@ -63,6 +63,7 @@ struct read_ftl {
 	u64 pcie_busy_ns, pcie_wait_ns, model_latency_ns, max_model_latency_ns;
 	struct rftl_profile *profile;
 	struct rftl_batch *batches;
+	struct rftl_engine *engine;
 };
 
 struct rftl_reference {

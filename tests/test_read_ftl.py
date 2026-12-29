@@ -1,9 +1,11 @@
 """Run the actual scheduler, command adapter, and CQ writers without a device."""
 from pathlib import Path
+import configparser
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +17,7 @@ def run_c(source):
         exe = Path(tmp) / 'test'
         subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Werror', '-Wno-unused-variable',
                         '-Isrc/ftl', '-Itests', '-pthread', 'src/ftl/model.c',
+                        'src/ftl/event.c', 'src/ftl/cache.c',
                         '-x', 'c', '-', '-o', exe], input=source, cwd=ROOT,
                        text=True, check=True)
         subprocess.run([exe], check=True, timeout=10)
@@ -25,10 +28,14 @@ class ReadFtlTests(unittest.TestCase):
     def test_model(self):
         run_c((ROOT / 'tests/read_ftl_test.c').read_text())
 
+    def test_event_engine_and_caches(self):
+        run_c((ROOT / 'tests/event_ftl_test.c').read_text())
+
     def test_snapshot_format(self):
         source = (ROOT / 'src/ftl/read_ftl.c').read_text()
         run_c(r'''
 #include "profile.h"
+#include "event.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -47,7 +54,9 @@ static void seq_printf(struct seq_file *out, const char *fmt, ...) {
     va_end(ap);
     assert(n > 0 && used + n < sizeof(out->buf));
 }
-''' + source[source.index("static void show_profile"):] + r'''
+#define module_param_named(...)
+#define module_param_string(...)
+''' + source[source.index("static struct rftl_options"):source.index("int read_ftl_configure")] + source[source.index("static void show_profile"):] + r'''
 int main(void) {
     struct rftl_geometry g = {1,1,1,1,8,4096,16384,4000,500,2048000000ULL,
                               64000000000ULL,true,true,true,RFTL_RANDOM,42,4096};
@@ -55,6 +64,7 @@ int main(void) {
     struct seq_file out = {0};
     u64 t;
     u32 left = 0;
+    assert(!parse_event_options());
     assert(!rftl_init(&f, &g, 131072, 0, true, 1));
     rftl_add(&f, 0, 0, 512, 0, &t);
     rftl_finish(&f, 0, 0);
@@ -72,6 +82,27 @@ int main(void) {
     out.buf[0] = 0;
     read_ftl_show(&out, &f);
     assert(strstr(out.buf, "metric=lateness samples=1 sum_ns=5 max_ns=5 p50_ns=5"));
+    assert(strstr(out.buf, "ftl_timing_engine=legacy"));
+    rftl_destroy(&f);
+    strcpy(channel_schedule_policy, "invalid");
+    assert(parse_event_options() == -EINVAL);
+    strcpy(channel_schedule_policy, "ready_first");
+    strcpy(ftl_timing_engine, "event_driven");
+    strcpy(dram_cache_fill_policy, "physical_page");
+    options.enable_dram_cache = options.enable_l2p_cache = true;
+    options.dram_cache_capacity_mb = 1;
+    assert(!parse_event_options());
+    assert(!rftl_init(&f, &g, 131072, 0, true, 1));
+    assert(!rftl_event_init(&f, &options, 0, 0));
+    assert(rftl_submit(&f, 0, 0, 512, 0, &t));
+    rftl_advance(&f, 30000);
+    out.buf[0] = 0;
+    read_ftl_show(&out, &f);
+    assert(strstr(out.buf, "ftl_timing_engine=event_driven"));
+    assert(strstr(out.buf, "channel_schedule_policy=ready_first"));
+    assert(strstr(out.buf, "submitted=1 completed=1"));
+    assert(strstr(out.buf, "data_hits=0 data_misses=1"));
+    assert(strstr(out.buf, "fill_bytes=16384 map_hits=0 map_misses=1"));
     rftl_destroy(&f);
 }
 ''')
@@ -133,6 +164,57 @@ int main(void) {
 }
 ''')
 
+    def test_dma_callback_waits_for_event_target(self):
+        source = (ROOT / "src/worker.c").read_text()
+        functions = [re.search(r"^static inline (?:void|bool) " + name + r"\(.*?^\}",
+                               source, re.M | re.S).group()
+                     for name in ("__swarmio_complete", "__swarmio_mark_copied",
+                                  "__swarmio_target_ready", "__swarmio_dma_cb")]
+        run_c(r'''
+#include "event.h"
+#include <assert.h>
+#define smp_load_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+struct swarmio_io_work { u64 nsecs_target; bool is_copied, is_internal, is_completed; };
+struct ns { struct read_ftl *ftl; };
+static struct { struct ns ns[1]; } dev, *vdev = &dev;
+static u64 now;
+static int completions;
+static u64 ktime_get_ns(void) { return now; }
+static bool __fill_cq_result(struct swarmio_io_work *w) { completions++; return true; }
+''' + "\n".join(functions) + r'''
+int main(void) {
+    struct read_ftl f;
+    struct rftl_options o = RFTL_OPTIONS_DEFAULT;
+    struct rftl_geometry g = {1,1,1,1,8,4096,16384,4000,500,2048000000ULL,
+                              64000000000ULL,true,true,true,RFTL_CHANNEL_FIRST,42,512};
+    struct swarmio_io_work w = {0};
+    dev.ns[0].ftl = &f;
+    o.event_driven = true;
+    assert(!rftl_init(&f, &g, 131072, 0, false, 1));
+    assert(!rftl_event_init(&f, &o, 0, 0));
+    assert(rftl_submit(&f, 0, 0, 512, 0, &w.nsecs_target));
+    now = 100;
+    __swarmio_dma_cb(&w);
+    assert(w.is_copied && !w.is_completed && !completions);
+    now = 4750;
+    rftl_advance(&f, now);
+    assert(__swarmio_target_ready(&w) && w.nsecs_target == 4758);
+    __swarmio_complete(&w);
+    assert(!completions);
+    now = 4758;
+    __swarmio_complete(&w);
+    assert(w.is_completed && completions == 1);
+    w = (struct swarmio_io_work){0};
+    assert(rftl_submit(&f, 0, 0, 512, now, &w.nsecs_target));
+    now = 10000;
+    rftl_advance(&f, now);
+    assert(!w.is_copied && !w.is_completed);
+    __swarmio_dma_cb(&w);
+    assert(w.is_completed && completions == 2);
+    rftl_destroy(&f);
+}
+''')
+
     def test_cq_retry_and_phase_wrap(self):
         for path, kind in [('worker', 'swarmio_io_work'), ('committer', 'swarmio_commit_desc')]:
             with self.subTest(path=path):
@@ -179,6 +261,44 @@ int main(void) {
 
 
 class LoadTests(unittest.TestCase):
+    def test_ablation_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "s6.conf"
+            out = Path(tmp) / "variants"
+            base.write_text((ROOT / "configs/read-ftl.conf").read_text()
+                            .replace("dsa_wq_sizes=2,32", "dsa_wq_sizes=2,30")
+                            .replace("enable_dram_cache=0", "enable_dram_cache=1"))
+            cmd = [sys.executable, "-B", ROOT / "scripts/read_ftl_ablation.py",
+                   "--base", base, "--out", out]
+            subprocess.run(cmd, check=True, capture_output=True)
+            groups = {}
+            for path in out.glob("*.conf"):
+                config = configparser.ConfigParser()
+                config.read(path)
+                self.assertEqual(config["build"]["coalesce_sqe"], "1")
+                load = dict(config["load"])
+                self.assertEqual(load["mapping_mode"], "table")
+                self.assertEqual(load["preload"], "existing")
+                self.assertEqual(load["dsa_wq_sizes"], "2,30")
+                groups[path.stem] = load
+            self.assertEqual(len(groups), 16)
+            for a, b, key in [
+                ("legacy", "event", "ftl_timing_engine"),
+                ("event", "ready", "channel_schedule_policy"),
+                ("ready", "backfill", "enable_channel_backfill"),
+                ("slots", "pipeline", "enable_nand_pipeline"),
+                ("event", "data", "enable_dram_cache"),
+                ("data", "both", "enable_l2p_cache"),
+                ("mapping", "both", "enable_dram_cache"),
+                ("both", "fill_merge", "enable_dram_fill_merge"),
+                ("both", "dram_timing", "enable_dram_timing"),
+                ("dram_timing", "dram_contention", "enable_dram_contention"),
+            ]:
+                self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, {key})
+            self.assertEqual(groups["combined"]["enable_channel_backfill"], "1")
+            self.assertEqual(groups["combined"]["enable_dram_fill_merge"], "1")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+
     def test_config_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             # BSD getopt does not support the GNU options used by load.sh.
@@ -209,6 +329,19 @@ class LoadTests(unittest.TestCase):
             ftl = args('-i', 'configs/read-ftl.conf')
             self.assertIn('model_type=read_ftl', ftl)
             self.assertIn('mapping_mode=auto', ftl)
+            self.assertIn('ftl_timing_engine=legacy', ftl)
+            self.assertIn('enable_dram_cache=0', ftl)
+            self.assertIn('enable_l2p_cache=0', ftl)
+            trial = Path(tmp) / 'event.conf'
+            config = (ROOT / 'configs/read-ftl.conf').read_text()
+            trial.write_text(config.replace('ftl_timing_engine=legacy', 'ftl_timing_engine=event_driven')
+                             .replace('enable_dram_cache=0', 'enable_dram_cache=1'))
+            loaded = args('-i', trial)
+            self.assertIn('ftl_timing_engine=event_driven', loaded)
+            self.assertIn('enable_dram_cache=1', loaded)
+            for line in trial.read_text().split('[load]')[1].split('memmap_start=')[0].splitlines():
+                if '=' in line and not line.startswith('#'):
+                    self.assertIn(line, loaded)
             self.assertIn('stats_sample_rate=0', ftl)
             self.assertIn('mapping_seed=42', ftl)
             self.assertIn('nand_output_granularity_bytes=512', ftl)
@@ -280,3 +413,17 @@ class StageOneCounters(unittest.TestCase):
             counters(snapshot(0, 0), snapshot(2, 1536), 2, 512, 0)
         s, mode = counters(snapshot(0, 0, True), snapshot(2, 1024, True), 2, 512, 0)
         self.assertEqual((mode, s["channel_read_amp"]), ("post", 1))
+
+        def event_snapshot(n, hits):
+            return ("ftl_timing_engine=event_driven enable_dram_cache=1 flash_page_bytes=16384\n"
+                    "nand_output_granularity_bytes=512\n"
+                    f"host_reads={n} host_bytes={n*512} fragments=1 groups=1 array_reads=1 "
+                    "hits=0 inflight=0 channel_bytes=16384\n"
+                    "array_bytes=16384 requested_bytes=512 model_latency_ns=20000\n"
+                    f"submitted={n} completed={n} retries=0\n"
+                    f"data_hits={hits} data_misses=1 fill_bytes=16384\n")
+
+        s, mode = counters(event_snapshot(1, 0), event_snapshot(3, 2), 2, 512, 0)
+        self.assertEqual((mode, s["channel_read_amp"], s["data_hits"]), ("delta", 0, 2))
+        s, mode = counters(event_snapshot(1, 0), event_snapshot(2, 1), 2, 512, 0)
+        self.assertEqual((mode, s["array_read_amp"], s["data_hits"]), ("post", 16, 1))

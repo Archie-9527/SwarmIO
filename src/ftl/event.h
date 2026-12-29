@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef SWARMIO_FTL_EVENT_H
+#define SWARMIO_FTL_EVENT_H
+
+#include "model.h"
+
+enum rftl_replace { RFTL_LRU, RFTL_FIFO, RFTL_RANDOM_WAY };
+enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
+
+struct rftl_options {
+	bool event_driven, ready_first, enable_channel_backfill;
+	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
+	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
+	bool enable_dram_cache, enable_dram_fill_merge, enable_l2p_cache;
+	bool enable_dram_timing, enable_dram_contention, reserved;
+	u32 dram_cache_capacity_mb, dram_cache_line_bytes, dram_cache_ways, dram_cache_hit_ns;
+	u32 l2p_cache_capacity_kb, l2p_cache_line_bytes, l2p_cache_ways;
+	u32 l2p_cache_hit_ns, l2p_cache_miss_penalty_ns;
+	u32 dram_read_latency_ns, dram_write_latency_ns;
+	u64 dram_bandwidth_bytes_per_sec;
+	enum rftl_replace data_policy, map_policy;
+	enum rftl_fill fill;
+};
+
+#define RFTL_OPTIONS_DEFAULT                 \
+	{ .page_buffer_slots = 1,            \
+	  .event_pool_entries = 4096,        \
+	  .dram_cache_capacity_mb = 1024,    \
+	  .dram_cache_line_bytes = 4096,     \
+	  .dram_cache_ways = 8,              \
+	  .dram_cache_hit_ns = 100,          \
+	  .l2p_cache_capacity_kb = 4096,     \
+	  .l2p_cache_line_bytes = 4096,      \
+	  .l2p_cache_ways = 8,               \
+	  .l2p_cache_hit_ns = 50,            \
+	  .l2p_cache_miss_penalty_ns = 4000, \
+	  .dram_read_latency_ns = 80,        \
+	  .dram_write_latency_ns = 80,       \
+	  .dram_bandwidth_bytes_per_sec = 51200000000ULL }
+
+struct rftl_event_stats {
+	u64 submitted, completed, retries, late_admissions, events;
+	u64 pending, peak_pending, pending_wait_ns, active, peak_active;
+	u64 batch_merges, pending_merges, output_merges, backfills, bypasses;
+	u64 pipeline_reads, overlap_ns, command_ns, buffer_evictions;
+	u64 data_hits, data_misses, data_evictions, fill_merges, fill_bytes;
+	u64 map_hits, map_misses, map_evictions, map_penalty_ns;
+	u64 dram_read_bytes, dram_write_bytes, dram_wait_ns, dram_busy_ns;
+	u64 metadata_bytes;
+};
+
+int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
+		    u64 reserved_bytes);
+void rftl_event_destroy(struct read_ftl *ftl);
+void rftl_event_reset(struct read_ftl *ftl);
+void rftl_event_snapshot(struct read_ftl *ftl, struct rftl_event_stats *out);
+/* A fetched SQ run is visible atomically to pollers. Lock only after
+ * the SQ DMA and release even on worker / fragment pool backpressure. */
+static inline void rftl_batch_lock(struct read_ftl *ftl)
+{
+	if (ftl && ftl->engine)
+		spin_lock(&ftl->pcie_lock);
+}
+
+static inline void rftl_batch_unlock(struct read_ftl *ftl)
+{
+	if (ftl && ftl->engine)
+		spin_unlock(&ftl->pcie_lock);
+}
+
+void rftl_barrier_locked(struct read_ftl *ftl);
+bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
+			u64 *target);
+bool rftl_submit(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
+		 u64 *target);
+void rftl_advance(struct read_ftl *ftl, u64 now);
+u32 rftl_output_bytes(const struct read_ftl *ftl, u64 sectors);
+#endif

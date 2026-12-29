@@ -4,6 +4,7 @@
  */
 #include "model.h"
 #include "profile.h"
+#include "event.h"
 #ifdef __KERNEL__
 #include <linux/bitops.h>
 #include <linux/sched.h>
@@ -69,6 +70,7 @@ struct rftl_reference rftl_reference(const struct rftl_geometry *g, u32 bytes)
 
 void rftl_destroy(struct read_ftl *ftl)
 {
+	rftl_event_destroy(ftl);
 	kvfree(ftl->profile);
 	kvfree(ftl->batches);
 	kvfree(ftl->l2p);
@@ -237,15 +239,17 @@ void rftl_reset(struct read_ftl *ftl)
 	const struct rftl_geometry *g = &ftl->g;
 	u32 c, d = g->luns_per_channel, p = g->planes_per_lun;
 
+	rftl_event_reset(ftl);
 	for (c = 0; c < g->num_channels; c++) {
 		struct rftl_channel *ch = &ftl->channels[c];
+		spinlock_t *lock = ftl->engine ? &ftl->pcie_lock : &ch->lock;
 
-		spin_lock(&ch->lock);
+		spin_lock(lock);
 		ch->next_free = 0;
 		memset(&ch->stats, 0, sizeof(ch->stats));
 		memset(ftl->lun_free + c * d, 0, d * sizeof(*ftl->lun_free));
 		memset(ftl->buffers + c * d * p, 0, d * p * sizeof(*ftl->buffers));
-		spin_unlock(&ch->lock);
+		spin_unlock(lock);
 	}
 	spin_lock(&ftl->pcie_lock);
 	ftl->pcie_free = ftl->host_reads = ftl->host_bytes = 0;
@@ -361,7 +365,7 @@ void rftl_add(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes,
 /* Count distinct aligned bursts, even for sparse, merged sector masks.
  * Collapsing each touched group to its low bit avoids a shift by 64.
  */
-static u32 output_bytes(const struct read_ftl *ftl, u64 sectors)
+u32 rftl_output_bytes(const struct read_ftl *ftl, u64 sectors)
 {
 	u32 unit = ftl->g.nand_output_granularity_bytes;
 	u32 stride = unit / RFTL_SECTOR;
@@ -383,7 +387,7 @@ static void reserve_page(struct read_ftl *ftl, u32 c, struct page_group *op, u64
 	u64 *free_at = &ftl->lun_free[lun];
 	struct rftl_buffer *buf = &ftl->buffers[lun * g->planes_per_lun + op->plane];
 	bool same = buf->valid && buf->key == op->key;
-	u32 bytes = output_bytes(ftl, op->sectors);
+	u32 bytes = rftl_output_bytes(ftl, op->sectors);
 	u64 ready, out_start, duration, lun_start = later(t, *free_at);
 
 	if (same && t < buf->array_ready && g->enable_inflight_merge) {
