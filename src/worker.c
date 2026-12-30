@@ -1000,7 +1000,11 @@ static int swarmio_nand_thread_fn(void *data)
 						      thread->id,
 						      vdev->num_nand_workers_initialized);
 		}
-		cond_resched();
+		/* Dedicated owners otherwise spin tens of millions of times per
+		 * second on the published window scalars. A short sleep keeps
+		 * the barrier response time in microseconds without burning the
+		 * whole core between windows. */
+		usleep_range(1, 2);
 		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
 				      &vdev->wait_queue);
 	}
@@ -1016,7 +1020,7 @@ static int swarmio_coordinator_thread_fn(void *data)
 			if (ftl && ftl->engine)
 				rftl_coordinator_poll(ftl, ktime_get_ns());
 		}
-		cond_resched();
+		usleep_range(1, 2);
 		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
 				      &vdev->wait_queue);
 	}
