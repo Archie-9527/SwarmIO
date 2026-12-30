@@ -1391,8 +1391,15 @@ static void test_dedicated_roles(void)
 		assert_drained(&f, &res[1], N);
 		compare_core(&res[0], &res[1], g.num_channels, 0, N);
 		rftl_event_snapshot(&f, &s);
-		if (combos[c].coordinator)
+		if (combos[c].coordinator) {
 			assert(s.coordinator_polls > 0);
+			assert(s.coordinator_batch_waits > 0);
+			assert(s.local_windows < 32);
+		}
+		if (combos[c].direct) {
+			assert(s.direct_commits == N);
+			assert(s.direct_entries == s.direct_owner_entries);
+		}
 		rftl_destroy(&f);
 	}
 }

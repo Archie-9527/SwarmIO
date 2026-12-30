@@ -534,9 +534,11 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.direct_prepare_calls, s.direct_lock_calls);
 	seq_printf(out, "enable_dedicated_nand_workers=%u nand_workers=%u "
 		   "enable_dedicated_coordinator=%u coordinator_polls=%llu "
+		   "coordinator_batch_waits=%llu coordinator_batch_items=%llu "
 		   "event_owner_threads=%u nand_threads=%u coordinator_threads=%u\n",
 		   o->dedicated_nand_workers, o->nand_workers,
 		   o->dedicated_coordinator, s.coordinator_polls,
+		   s.coordinator_batch_waits, s.coordinator_batch_items,
 		   o->dedicated_nand_workers ? o->nand_workers : o->worker_count,
 		   o->dedicated_nand_workers ? o->nand_workers : 0,
 		   o->dedicated_coordinator ? 1 : 0);

@@ -110,6 +110,7 @@ struct rftl_event_stats {
 	u64 direct_owner_entries, direct_retries, direct_queue_full;
 	u64 direct_pending_fragments, direct_peak_queue;
 	u64 coordinator_polls;
+	u64 coordinator_batch_waits, coordinator_batch_items;
 	/* Opt4 diagnostic counters. Timers are sampled only with event_profile. */
 	u64 direct_prepare_ns, direct_lock_wait_ns, direct_hold_ns;
 	u64 direct_prepare_calls, direct_lock_calls;
