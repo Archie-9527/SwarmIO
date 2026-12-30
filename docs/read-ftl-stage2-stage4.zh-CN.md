@@ -1,10 +1,10 @@
 # 只读 FTL 阶段二与阶段四
 
-分支 `v2-readftl-stage2-stage4` 基于阶段一 `d271718`。本阶段验证功能和模型时序。性能、GPU/DSA 联调与服务器上的实际完成偏差留待统一测试。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。
+优化分支 `v2-readftl-stage2-opt` 基于 `v2-readftl-stage2-stage4` 的 `ff84ab5`。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。
 
 ## 快速使用
 
-[示例配置](../configs/read-ftl.conf) 中新增开关默认关闭。旧配置缺少这些字段时也走 `legacy`。仅启用阶段二的最小改动是在已有 `[load]` 段中设置 `ftl_timing_engine=event_driven`。下面是同时启用调度、流水线和两种缓存的示例。替换同名键，保留机器相关设置。
+[示例配置](../configs/read-ftl.conf) 默认采用 `legacy`。旧配置缺少这些字段时也走 `legacy`。仅启用阶段二的最小改动是在已有 `[load]` 段中设置 `ftl_timing_engine=event_driven`。下面是同时启用调度、流水线和两种缓存的示例。替换同名键，保留机器相关设置。
 
 ```ini
 [load]
@@ -72,7 +72,23 @@ diff -u results/ablation-01/slots.conf results/ablation-01/pipeline.conf
 | `nand_command_ns` | 0 | 新阵列读的命令占用 Channel 的时间，0 表示忽略 |
 | `event_pool_entries` | 4096 | 256 至 65536，以逻辑页片段为单位，主机请求池同规模。128 KiB 请求在 512 B 逻辑页下需要 256 个片段 |
 
-阶段一的 `enable_page_coalescing` 控制批内跨命令合并。关闭它仍允许同一主机命令的片段合并。若要完全隔离同页复用，应同时检查 pending、output、inflight、Page Buffer 和 DRAM 填充合并。事件引擎采用共享锁保护调度状态，在模拟时间戳之间释放锁。多 Dispatcher 迟到的请求从当前模拟时间开始处理，不回滚已输出的数据。
+阶段一的 `enable_page_coalescing` 控制批内跨命令合并。关闭它仍允许同一主机命令的片段合并。若要完全隔离同页复用，应同时检查 pending、output、inflight、Page Buffer 和 DRAM 填充合并。
+
+## 优化版本的调度与背压
+
+Dispatcher 在接纳锁内为整条读预留全部片段并追加到输入链表。持有时钟锁的 Worker 一次摘走整批输入，释放接纳锁后拆分和排程。每次轮询最多推进 128 个完整时间戳，同一时间戳中的事件不会拆开。其他 Worker 仍可处理数据搬运和 CQ。模拟时钟不会越过尚未处理的事件，迟到的请求从当前时钟开始处理，不回滚已完成的传输。实时运行的到达顺序和请求分批仍会受 CPU 调度影响。
+
+每个 LUN 仅将等待发射的队首加入 Channel 候选队列。零命令耗时下，受阻队首等本 LUN 阵列读或传输结束再重试。有命令耗时时也需在总线可用后重试。FCFS 直接检查通道队首。Ready First 分开维护已发射但尚未就绪的页和已就绪的页，按入队顺序处理同一就绪时间的候选。跨批回填只检查排在候选之前、已知就绪时间的传输。
+
+| 加载参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `event_parallel_channels` | 1 | 其他 Worker 可在同一时间戳协助独立 Channel 仲裁。置 0 时全部仲裁由推进时钟的 Worker 完成 |
+| `event_pool_backpressure` | 1 | 事件池耗尽或不足以容纳整条请求时暂停派发，至少恢复 32 个片段且能容纳触发暂停的请求后再继续。置 0 仍检查容量，保留逐条失败重试 |
+| `event_measure_runtime` | 0 | 开启后测量时钟推进的实际耗时，会引入读钟开销。与 `stats_sample_rate` 独立 |
+
+每个 Channel 单独加锁，仲裁产生的新定时事件由时钟持有者按 Channel 编号加入共享堆。缓存、事件堆和时间戳的推进仍然串行。PCIe 锁仅在发布目标时间及读写 PCIe 统计时使用。上述开关只影响事件引擎。要对照原扫描算法，使用原提交 `ff84ab5`。
+
+本地可执行 `python3 -B scripts/check_event_replay.py --repeat 3`。脚本从 Git 导出 `ff84ab5`，分别编译旧版和当前工作树，比较每条请求的目标时间、通道计数、PCIe 计时及原有事件计数，排除变化的元数据大小。每轮包括 9 组 512 B 随机读和 192 组混合负载。`model_MIOPS` 按模型 PCIe 结束时间计算，`old_MIOPS` 和 `new_MIOPS` 是单线程用户态回放速率中位数。该测试不含内核、GPU 或 DSA。
 
 ## 阶段四的缓存语义
 
@@ -118,3 +134,12 @@ cat /proc/swarmio/read_ftl
 - `groups = array_reads + hits + inflight`。这里的 hits 是 Page Buffer 命中。`batch_merges`、`pending_merges`、`output_merges` 分开计数。`bypasses` 包含跨批的 `backfills`，`pipeline_reads` 和 `overlap_ns` 分别记录流水线发射次数和实际重叠时间。
 - `data_hits`、`data_misses` 按访问的缓存行计数，部分命中行计一次 miss。`fill_bytes` 为填充量，`map_penalty_ns` 为映射罚时之和。`dram_wait_ns` 和 `dram_busy_ns` 分别记录总线等待和传输时间。`metadata_bytes` 为引擎分配区大小，使用系统内存时另计外部静态 L2P。
 - 完全命中数据缓存时，`channel_bytes` 和 `array_reads` 的增量可为 0。整页填充会放大 `channel_bytes`，不会改变 `host_bytes`。`ref_bytes` 行仍是阶段一参考值。事件模式用 `model_latency_ns / host_reads` 或采样直方图分析模型时间，Dispatcher 原有的目标时间计数不再更新，`schedule_batch` 只包含前端校验和到达时间记录。
+
+
+### 优化诊断指标
+
+- `(issue_checks + ready_checks + gap_checks) / completed` 统计每条已完成请求平均检查的发射候选、输出候选和回填约束数。它不包括队列插入或堆维护。
+- `assisted_runs / channel_runs` 表示其他 Worker 代为仲裁的比例，同一时间戳只有一个 Channel 要处理时无需协助。
+- `pressure_stops` 记录从正常派发转为暂停的次数。暂停时跳过的 SQ 不计入 `retries`，请结合吞吐和 `peak_pending` 判断实际效果。
+- `admission_delay_ns / late_admissions` 是迟到请求的平均补偿时间。若未迟到则跳过计算。`max_admission_delay_ns` 给出最大值。补偿量是模型时钟超过到达时间加控制器开销的差值。
+- `advance_calls` 是实际获得时钟锁的推进次数。打开运行计时后，`advance_ns` 记录累计推进墙钟耗时，含空轮询和等待，`detach_ns` 是其中获取接纳锁并摘取输入的时间，`max_advance_ns` 为单轮峰值。峰值以最近一次复位为起点，不能对两次快照做差。运行计时不参与 NAND、缓存或 PCIe 建模。

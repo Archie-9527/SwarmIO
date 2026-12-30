@@ -487,18 +487,31 @@ static bool swarmio_proc_admin_queues(struct swarmio_dispatcher *dispatcher)
 }
 
 /// @brief 轮询本服务单元负责的 I/O SQ，并留下实际已派发的位置。
-static bool
-swarmio_proc_submission_queues(struct swarmio_dispatcher *dispatcher)
+static bool swarmio_proc_submission_queues(struct swarmio_dispatcher *dispatcher)
 {
 	bool updated = false;
 	int qid, dbs_idx, new_db, old_db;
 	int start = dispatcher->qids.start;
 	int end = dispatcher->qids.end;
 	int stride = dispatcher->qids.stride;
-	if (start == -1)
-		return false;
+	int first = dispatcher->resume_qid;
+	int pos;
 
-	for (qid = start; qid <= end; qid += stride) {
+	if (start == -1 || start > end || stride <= 0)
+		return false;
+	if (first < start || first > end || (first - start) % stride)
+		first = start;
+
+	/* Continue from the first unvisited SQ. Restarting at the lowest QID
+	 * after every refill could indefinitely starve the higher queues. */
+	dispatcher->resume_qid = 0;
+	for (pos = start, qid = first; pos <= end; pos += stride, qid += stride) {
+		if (qid > end)
+			qid = start;
+		if (rftl_backpressured(vdev->ns[0].ftl)) {
+			dispatcher->resume_qid = qid;
+			break;
+		}
 		if (unlikely(READ_ONCE(vdev->stop_flag) ||
 			     atomic_read(&vdev->io_error)))
 			break;
@@ -1238,7 +1251,8 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 #endif
 	for (seq = 0; seq < num_proc; seq++) {
 		size_t io_size;
-		if (!__dispatch_sq_entry(sqid, sq_entry, &io_size, dispatcher))
+		if (rftl_backpressured(vdev->ns[0].ftl) ||
+		    !__dispatch_sq_entry(sqid, sq_entry, &io_size, dispatcher))
 			break;
 
 		if (++sq_entry == sq->queue_size) {

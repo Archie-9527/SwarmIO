@@ -557,7 +557,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	/* Poll even if no further SQ entries arrive. Model progress is
 	 * independent of the order in which DMA callbacks fire. */
 	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
-		rftl_advance(vdev->ns[0].ftl, ktime_get_ns());
+		rftl_poll(vdev->ns[0].ftl, ktime_get_ns());
 
 	/* loop2: completion */
 	i = local_queue->head;

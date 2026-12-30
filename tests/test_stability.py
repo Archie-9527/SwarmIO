@@ -25,6 +25,50 @@ class StabilityTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
+    def test_backpressure_resumes_at_next_sq(self):
+        stubs = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <assert.h>
+#define unlikely(x) (x)
+#define READ_ONCE(x) (x)
+#define atomic_read(p) (*(p))
+#define SWARMIO_INFO(...) ((void)0)
+#define test_bit(...) 0
+#define set_bit(...) ((void)0)
+struct swarmio_dispatcher { struct {int start, end, stride;} qids; int resume_qid; };
+static struct { int dbs[16], old_dbs[16], stop_flag, io_error; void *sqes[8]; } dev, *vdev=&dev;
+static int paused, trace_first_io, seen;
+#define rftl_backpressured(f) paused
+static int swarmio_dispatch_sq(int qid, int tail, int head, struct swarmio_dispatcher *d)
+{
+    seen = qid;
+    paused = 1;
+    return head + 1;
+}
+"""
+        exercise = r"""
+int main(void) {
+    struct swarmio_dispatcher d = {{1, 6, 2}, 0};
+    for (int i=1; i<=6; i++) {
+        dev.dbs[2*i] = 10;
+        dev.sqes[i] = &dev;
+    }
+    for (int i=0; i<9; i++) {
+        paused = 0;
+        assert(swarmio_proc_submission_queues(&d));
+        assert(seen == 1 + 2*(i%3));
+        assert(!swarmio_proc_submission_queues(&d));
+    }
+    d.qids.start = 2;
+    paused = 0;
+    assert(swarmio_proc_submission_queues(&d) && seen == 2);
+}
+"""
+        self.run_c_check(stubs + source_function('src/dispatcher.c', 'swarmio_proc_submission_queues')
+                         + exercise)
+
+    @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
     def test_admin_reset_reused_addresses(self):
         stubs = r"""
 #include <assert.h>
@@ -126,6 +170,7 @@ typedef uint32_t u32;
 #define ktime_get_ns() (1ULL)
 #define swarmio_trace_sqe(...) ((void)0)
 static int batch_locked;
+#define rftl_backpressured(f) false
 #define rftl_batch_lock(f) do { assert(!batch_locked); batch_locked = 1; } while (0)
 #define rftl_batch_unlock(f) do { assert(batch_locked); batch_locked = 0; } while (0)
 struct nvme_command { struct { u32 nsid; } common; };

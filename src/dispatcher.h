@@ -33,6 +33,7 @@ struct swarmio_dispatcher {
 		int end; /**< 负责范围的 SQ ID 上界。 */
 		int stride; /**< 扫描时相邻 SQ ID 之间的步长。 */
 	} qids;
+	int resume_qid; /* First unvisited queue after event pool backpressure. */
 
 #ifdef CONFIG_SWARMIO_DISP_ALLOC_WORKER_RR
 	int worker_turn;

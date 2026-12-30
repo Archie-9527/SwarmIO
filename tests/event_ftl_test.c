@@ -290,15 +290,20 @@ static void pressure(void)
 	init(&f, o);
 	for (i = 0; i < 256; i++)
 		submit(&f, i * 32, i, t + i);
+	assert(rftl_backpressured(&f) && stats(&f).pressure_stops == 1);
 	t[256] = 77;
 	assert(!rftl_submit(&f, 0, 0, 512, 300, t + 256));
 	assert(t[256] == 77 && stats(&f).retries == 1);
 	rftl_advance(&f, 2000000);
+	assert(!rftl_backpressured(&f));
 	assert(f.host_reads == 256 && stats(&f).completed == 256);
 	for (i = 0; i < 256; i++)
 		assert(t[i] >= i + 4758);
 	submit(&f, 0, 1, t + 256);
 	assert(stats(&f).late_admissions == 1);
+	assert(stats(&f).admission_delay_ns == 2000000 - 501);
+	rftl_advance(&f, 2000000);
+	assert(stats(&f).late_admissions == 1 && stats(&f).max_admission_delay_ns == 1999499);
 	rftl_reset(&f);
 	rftl_advance(&f, 5000000);
 	assert(t[256] == 0 && !f.host_reads);
@@ -471,8 +476,8 @@ static void *produce(void *ptr)
 
 	for (i = 0; i < 100; i++) {
 		while (!rftl_submit(p->f, p->id, (i * 7) % 256, 512, i * 20, p->targets + i))
-			rftl_advance(p->f, 1000000);
-		rftl_advance(p->f, i * 200);
+			rftl_poll(p->f, 1000000);
+		rftl_poll(p->f, i * 200);
 	}
 	return NULL;
 }
@@ -487,7 +492,7 @@ static void concurrent(void)
 
 	o.enable_dram_cache = o.enable_l2p_cache = o.enable_dram_fill_merge = true;
 	o.enable_output_coalescing = o.ready_first = o.enable_channel_backfill = true;
-	o.event_pool_entries = 512;
+	o.event_pool_entries = 256;
 	init(&f, o);
 	for (i = 0; i < 4; i++) {
 		p[i].f = &f;
@@ -504,12 +509,72 @@ static void concurrent(void)
 	rftl_destroy(&f);
 }
 
+static void *poll_many(void *arg)
+{
+	struct read_ftl *f = arg;
+	u32 i;
+
+	for (i = 0; i < 512; i++)
+		rftl_poll(f, 100000000);
+	return NULL;
+}
+
+/* Same set of arrivals for a serial clock and four competing workers. */
+static void parallel_replay(void)
+{
+	enum { N = 4096 };
+	struct read_ftl a, b;
+	struct rftl_geometry g = geometry;
+	struct rftl_options o = defaults();
+	struct rftl_event_stats s;
+	pthread_t threads[4];
+	u64 t[N], u[N];
+	u32 i;
+
+	g.num_channels = g.luns_per_channel = 8;
+	g.planes_per_lun = 2;
+	g.blocks_per_plane = 1;
+	o.event_pool_entries = N;
+	o.ready_first = o.enable_channel_backfill = true;
+	o.parallel_channels = o.pool_backpressure = false;
+	assert(!rftl_init(&a, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&a, &o, 0, 0));
+	o.parallel_channels = o.pool_backpressure = o.measure_runtime = true;
+	assert(!rftl_init(&b, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&b, &o, 0, 0));
+	for (i = 0; i < N; i++) {
+		u64 lba = ((i * 97) % 8192) * 32;
+		assert(rftl_submit(&a, i % 4, lba, 512, i / 128, t + i));
+		assert(rftl_submit(&b, i % 4, lba, 512, i / 128, u + i));
+	}
+	assert(!rftl_backpressured(&a) && rftl_backpressured(&b));
+	rftl_advance(&a, 100000000);
+	rftl_poll(&b, 100000000);
+	assert(stats(&b).completed < N); /* bounded catch-up */
+	for (i = 0; i < 4; i++)
+		assert(!pthread_create(&threads[i], NULL, poll_many, &b));
+	for (i = 0; i < 4; i++)
+		pthread_join(threads[i], NULL);
+	s = stats(&b);
+	assert(!rftl_backpressured(&b) && s.completed == N && !s.pending && !s.active);
+	assert(s.advance_ns >= s.max_advance_ns && s.max_advance_ns && s.detach_ns <= s.advance_ns);
+	assert(!stats(&a).advance_ns && !stats(&a).assisted_runs);
+	assert(s.issue_checks < 4 * N && s.assisted_runs <= s.channel_runs);
+	assert(s.events == stats(&a).events && s.backfills == stats(&a).backfills);
+	assert(!memcmp(t, u, sizeof(t)));
+	for (i = 0; i < 8; i++)
+		assert(!memcmp(&a.channels[i].stats, &b.channels[i].stats, sizeof(struct rftl_stats)));
+	rftl_destroy(&a);
+	rftl_destroy(&b);
+}
+
 int main(void)
 {
 	invalid_options();
 	edge_cases();
 	replay();
 	concurrent();
+	parallel_replay();
 	scheduling();
 	merging();
 	pipeline();

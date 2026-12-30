@@ -167,7 +167,7 @@ def counters(before, after, n, size, extra):
         totals.update({k: int(v) for k, v in fields(detail).items()
                        if k != "max_model_latency_ns"})
         for line in snap.splitlines():
-            if line.startswith(("submitted=", "data_hits=")):
+            if line.startswith(("submitted=", "data_hits=", "issue_checks=")):
                 totals.update({k: int(v) for k, v in fields(line).items()})
         return totals
 

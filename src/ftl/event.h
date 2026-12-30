@@ -9,6 +9,7 @@ enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
 
 struct rftl_options {
 	bool event_driven, ready_first, enable_channel_backfill;
+	bool parallel_channels, pool_backpressure, measure_runtime;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
 	bool enable_dram_cache, enable_dram_fill_merge, enable_l2p_cache;
@@ -23,7 +24,9 @@ struct rftl_options {
 };
 
 #define RFTL_OPTIONS_DEFAULT                 \
-	{ .page_buffer_slots = 1,            \
+	{ .parallel_channels = true,         \
+	  .pool_backpressure = true,         \
+	  .page_buffer_slots = 1,            \
 	  .event_pool_entries = 4096,        \
 	  .dram_cache_capacity_mb = 1024,    \
 	  .dram_cache_line_bytes = 4096,     \
@@ -47,6 +50,10 @@ struct rftl_event_stats {
 	u64 map_hits, map_misses, map_evictions, map_penalty_ns;
 	u64 dram_read_bytes, dram_write_bytes, dram_wait_ns, dram_busy_ns;
 	u64 metadata_bytes;
+	/* Execution cost is separate from simulated NAND/PCIe time. */
+	u64 admission_delay_ns, max_admission_delay_ns;
+	u64 issue_checks, ready_checks, gap_checks, channel_runs, assisted_runs;
+	u64 pressure_stops, advance_calls, advance_ns, max_advance_ns, detach_ns;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -56,18 +63,10 @@ void rftl_event_reset(struct read_ftl *ftl);
 void rftl_event_snapshot(struct read_ftl *ftl, struct rftl_event_stats *out);
 /* A fetched SQ run is visible atomically to pollers. Lock only after
  * the SQ DMA and release even on worker / fragment pool backpressure. */
-static inline void rftl_batch_lock(struct read_ftl *ftl)
-{
-	if (ftl && ftl->engine)
-		spin_lock(&ftl->pcie_lock);
-}
-
-static inline void rftl_batch_unlock(struct read_ftl *ftl)
-{
-	if (ftl && ftl->engine)
-		spin_unlock(&ftl->pcie_lock);
-}
-
+void rftl_batch_lock(struct read_ftl *ftl);
+void rftl_batch_unlock(struct read_ftl *ftl);
+bool rftl_backpressured(struct read_ftl *ftl);
+void rftl_poll(struct read_ftl *ftl, u64 now);
 void rftl_barrier_locked(struct read_ftl *ftl);
 bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 			u64 *target);

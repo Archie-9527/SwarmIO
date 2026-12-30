@@ -104,6 +104,7 @@ parse_config() {
                 ftl_timing_engine|channel_schedule_policy|enable_channel_backfill|\
                 enable_pending_merge|enable_output_coalescing|enable_nand_pipeline|\
                 page_buffer_slots|nand_command_ns|event_pool_entries|\
+                event_parallel_channels|event_pool_backpressure|event_measure_runtime|\
                 enable_dram_cache|dram_cache_capacity_mb|dram_cache_line_bytes|\
                 dram_cache_ways|dram_cache_policy|dram_cache_fill_policy|\
                 dram_cache_hit_ns|enable_dram_fill_merge|enable_l2p_cache|\

@@ -101,6 +101,9 @@ int main(void) {
     assert(strstr(out.buf, "ftl_timing_engine=event_driven"));
     assert(strstr(out.buf, "channel_schedule_policy=ready_first"));
     assert(strstr(out.buf, "submitted=1 completed=1"));
+    assert(strstr(out.buf, "event_parallel_channels=1 event_pool_backpressure=1 event_measure_runtime=0"));
+    assert(strstr(out.buf, "issue_checks=1 ready_checks=1"));
+    assert(strstr(out.buf, "advance_calls=1 advance_ns=0 detach_ns=0"));
     assert(strstr(out.buf, "data_hits=0 data_misses=1"));
     assert(strstr(out.buf, "fill_bytes=16384 map_hits=0 map_misses=1"));
     rftl_destroy(&f);
@@ -401,10 +404,14 @@ class StageOneCounters(unittest.TestCase):
                 return row
             return ("nand_output_granularity_bytes=4096\n" + row +
                     f"array_bytes={16384*n} requested_bytes={512*n} "
-                    f"model_latency_ns={6508*n} max_model_latency_ns=6508\n")
+                    f"model_latency_ns={6508*n} max_model_latency_ns=6508\n"
+                    f"pending=0 max_advance_ns={n*14}\n"
+                    f"issue_checks={n*2} advance_ns={n*10}\n")
 
         counters = scope["counters"]
         s, mode = counters(snapshot(1, 4096), snapshot(3, 12288), 2, 512, 0)
+        self.assertEqual((s['issue_checks'], s['advance_ns']), (4, 20))
+        self.assertNotIn('max_advance_ns', s)
         self.assertEqual((mode, s["channel_read_amp"], s["array_read_amp"],
                           s["mean_model_ns"]), ("delta", 8, 32, 6508))
         with self.assertRaises(ValueError):

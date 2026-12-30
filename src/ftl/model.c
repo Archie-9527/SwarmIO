@@ -242,14 +242,13 @@ void rftl_reset(struct read_ftl *ftl)
 	rftl_event_reset(ftl);
 	for (c = 0; c < g->num_channels; c++) {
 		struct rftl_channel *ch = &ftl->channels[c];
-		spinlock_t *lock = ftl->engine ? &ftl->pcie_lock : &ch->lock;
 
-		spin_lock(lock);
+		spin_lock(&ch->lock);
 		ch->next_free = 0;
 		memset(&ch->stats, 0, sizeof(ch->stats));
 		memset(ftl->lun_free + c * d, 0, d * sizeof(*ftl->lun_free));
 		memset(ftl->buffers + c * d * p, 0, d * p * sizeof(*ftl->buffers));
-		spin_unlock(lock);
+		spin_unlock(&ch->lock);
 	}
 	spin_lock(&ftl->pcie_lock);
 	ftl->pcie_free = ftl->host_reads = ftl->host_bytes = 0;

@@ -79,6 +79,9 @@ EVENT_PARAM(enable_nand_pipeline, bool);
 EVENT_PARAM(page_buffer_slots, uint);
 EVENT_PARAM(nand_command_ns, uint);
 EVENT_PARAM(event_pool_entries, uint);
+module_param_named(event_parallel_channels, options.parallel_channels, bool, 0444);
+module_param_named(event_pool_backpressure, options.pool_backpressure, bool, 0444);
+module_param_named(event_measure_runtime, options.measure_runtime, bool, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -383,10 +386,12 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 	rftl_event_snapshot(ftl, &s);
 	seq_printf(out, "channel_schedule_policy=%s enable_channel_backfill=%u enable_pending_merge=%u "
 		   "enable_output_coalescing=%u enable_nand_pipeline=%u page_buffer_slots=%u "
-		   "nand_command_ns=%u event_pool_entries=%u ftl_metadata_backend=%s\n",
+		   "nand_command_ns=%u event_pool_entries=%u ftl_metadata_backend=%s "
+		   "event_parallel_channels=%u event_pool_backpressure=%u event_measure_runtime=%u\n",
 		   channel_schedule_policy, o->enable_channel_backfill, o->enable_pending_merge,
 		   o->enable_output_coalescing, o->enable_nand_pipeline, o->page_buffer_slots,
-		   o->nand_command_ns, o->event_pool_entries, ftl_metadata_backend);
+		   o->nand_command_ns, o->event_pool_entries, ftl_metadata_backend,
+		   o->parallel_channels, o->pool_backpressure, o->measure_runtime);
 	seq_printf(out, "enable_dram_cache=%u dram_cache_capacity_mb=%u dram_cache_line_bytes=%u "
 		   "dram_cache_ways=%u dram_cache_policy=%s dram_cache_fill_policy=%s "
 		   "dram_cache_hit_ns=%u enable_dram_fill_merge=%u\n",
@@ -402,8 +407,15 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   "dram_write_latency_ns=%u dram_bandwidth_bytes_per_sec=%llu\n",
 		   o->enable_dram_timing, o->enable_dram_contention, o->dram_read_latency_ns,
 		   o->dram_write_latency_ns, o->dram_bandwidth_bytes_per_sec);
-	seq_printf(out, "pending=%llu peak_pending=%llu active=%llu peak_active=%llu metadata_bytes=%llu\n",
-		   s.pending, s.peak_pending, s.active, s.peak_active, s.metadata_bytes);
+	seq_printf(out, "pending=%llu peak_pending=%llu active=%llu peak_active=%llu metadata_bytes=%llu "
+		   "max_admission_delay_ns=%llu max_advance_ns=%llu\n",
+		   s.pending, s.peak_pending, s.active, s.peak_active, s.metadata_bytes,
+		   s.max_admission_delay_ns, s.max_advance_ns);
+	seq_printf(out, "issue_checks=%llu ready_checks=%llu gap_checks=%llu channel_runs=%llu "
+		   "assisted_runs=%llu pressure_stops=%llu admission_delay_ns=%llu "
+		   "advance_calls=%llu advance_ns=%llu detach_ns=%llu\n",
+		   s.issue_checks, s.ready_checks, s.gap_checks, s.channel_runs, s.assisted_runs,
+		   s.pressure_stops, s.admission_delay_ns, s.advance_calls, s.advance_ns, s.detach_ns);
 	seq_printf(out, "submitted=%llu completed=%llu retries=%llu late_admissions=%llu events=%llu "
 		   "pending_wait_ns=%llu batch_merges=%llu pending_merges=%llu output_merges=%llu "
 		   "backfills=%llu bypasses=%llu pipeline_reads=%llu overlap_ns=%llu "
@@ -454,11 +466,10 @@ void read_ftl_show(struct seq_file *out, struct read_ftl *ftl)
 	for (i = 0; i < g->num_channels; i++) {
 		struct rftl_channel *ch = &ftl->channels[i];
 		struct rftl_stats s;
-		spinlock_t *lock = ftl->engine ? &ftl->pcie_lock : &ch->lock;
 
-		spin_lock(lock);
+		spin_lock(&ch->lock);
 		s = ch->stats;
-		spin_unlock(lock);
+		spin_unlock(&ch->lock);
 		seq_printf(out, "channel=%u groups=%llu array_reads=%llu output_bytes=%llu "
 			   "requested_bytes=%llu channel_busy_ns=%llu array_busy_ns=%llu "
 			   "lun_wait_ns=%llu channel_wait_ns=%llu hits=%llu inflight=%llu\n",
