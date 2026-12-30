@@ -1731,50 +1731,75 @@ static u32 direct_queue_used(const struct rftl_direct_queue *q)
 	return (q->tail + q->capacity - head) % q->capacity;
 }
 
-static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
-				 u32 bytes, u64 arrival, u64 *target)
-{
-	struct rftl_engine *e = f->engine;
-	u32 width = f->g.logical_page_bytes / RFTL_SECTOR;
-	u32 counts[RFTL_MAX_CHANNELS] = { 0 };
-	u32 offset = slba % width, left = bytes / RFTL_SECTOR;
-	u32 needed, i, frag = 0;
-	u64 lpn = slba / width;
-	u64 seq;
-	struct event_host *h;
-	struct event_job *reserved = NULL;
+struct rftl_direct_plan {
+	struct rftl_ppa ppas[RFTL_DIRECT_QUEUE_ENTRIES - 1];
+	u32 counts[RFTL_MAX_CHANNELS];
+	u32 needed;
 	bool fast;
+};
 
+/* Static L2P and the logical-page split are immutable in channel_local mode.
+ * This runs on the Dispatcher before it takes admission_lock. */
+static bool direct_prepare(struct read_ftl *f, u64 slba, u32 bytes,
+			   struct rftl_direct_plan *plan)
+{
+	u32 width = f->g.logical_page_bytes / RFTL_SECTOR;
+	u32 offset = slba % width, left = bytes / RFTL_SECTOR;
+	u32 needed, i;
+	u64 lpn = slba / width;
+
+	memset(plan, 0, sizeof(*plan));
 	if (rftl_validate(f, slba, bytes) != RFTL_OK)
 		return false;
 	needed = (slba % width + bytes / RFTL_SECTOR + width - 1) / width;
+	if (needed > RFTL_DIRECT_QUEUE_ENTRIES - 1)
+		return false;
+	plan->needed = needed;
+	plan->fast = f->engine->o.single_page_fastpath && bytes == 512 &&
+		     needed == 1 && !f->engine->o.enable_dram_cache &&
+		     !f->engine->o.enable_l2p_cache;
+	for (i = 0; i < needed; i++) {
+		struct rftl_ppa a = rftl_lookup(f, lpn++);
+		u32 count = left < width - offset ? left : width - offset;
+
+		plan->ppas[i] = a;
+		plan->counts[a.channel]++;
+		left -= count;
+		offset = 0;
+		if (!left)
+			break;
+	}
+	return i + 1 == needed;
+}
+
+/* Called with admission_lock held. PPA and fragment masks are already in
+ * plan; only credits, host/job reservation and queue publication remain. */
+static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
+				 u32 bytes, u64 arrival, u64 *target,
+				 const struct rftl_direct_plan *plan)
+{
+	struct rftl_engine *e = f->engine;
+	u32 needed = plan->needed;
+	u32 width = f->g.logical_page_bytes / RFTL_SECTOR;
+	u32 offset = slba % width, left = bytes / RFTL_SECTOR;
+	u32 i, frag = 0;
+	u64 seq;
+	struct event_host *h;
+	struct event_job *reserved = NULL;
+
 	if (needed > e->credits || !e->free_hosts ||
 	    needed > e->o.event_pool_entries) {
 		pause_admission(e, needed);
 		e->stats.retries++;
 		return false;
 	}
-	/* Static L2P is immutable in channel_local mode. Count target queue
-	 * space before touching any host, credit or Worker target. */
-	for (i = 0; i < needed; i++) {
-		struct rftl_ppa a = rftl_lookup(f, lpn++);
-		u32 count = left < width - offset ? left : width - offset;
-
-		counts[a.channel]++;
-		left -= count;
-		offset = 0;
-		if (!left)
-			break;
-	}
-	if (i + 1 != needed)
-		return false;
 	for (i = 0; i < e->channels; i++) {
 		struct rftl_direct_queue *q;
 
-		if (!counts[i])
+		if (!plan->counts[i])
 			continue;
 		q = direct_queue(e, dispatcher, i);
-		if (counts[i] > q->capacity - 1 - direct_queue_used(q)) {
+		if (plan->counts[i] > q->capacity - 1 - direct_queue_used(q)) {
 			e->stats.retries++;
 			e->stats.direct_retries++;
 			e->stats.direct_queue_full++;
@@ -1782,9 +1807,6 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 			return false;
 		}
 	}
-	/* Reserve all jobs before publishing the host. Jobs may still be in a
-	 * Channel's reclaimed list even though credits were returned; restore
-	 * the temporary list on exhaustion, leaving no visible side effect. */
 	for (i = 0; i < needed; i++) {
 		if (!e->free_jobs) {
 			while (reserved) {
@@ -1808,8 +1830,6 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 	}
 	h = e->free_hosts;
 	e->free_hosts = h->next;
-	fast = e->o.single_page_fastpath && bytes == 512 && needed == 1 &&
-	       !e->o.enable_dram_cache && !e->o.enable_l2p_cache;
 	*h = (struct event_host){
 		.arrival = arrival, .target = target, .remaining = needed,
 		.bytes = bytes, .slba = slba, .epoch = e->epoch,
@@ -1820,7 +1840,7 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 	e->credits -= needed;
 	e->stats.submitted++;
 	e->stats.ppa_lookups += needed;
-	if (fast)
+	if (plan->fast)
 		e->stats.fastpath_reads++;
 	seq = ++e->direct_seq;
 	e->stats.direct_commits++;
@@ -1833,11 +1853,8 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 		if (pending > e->stats.direct_peak_queue)
 			e->stats.direct_peak_queue = pending;
 	}
-	left = bytes / RFTL_SECTOR;
-	offset = slba % width;
-	lpn = slba / width;
 	for (i = 0; i < needed; i++) {
-		struct rftl_ppa a = rftl_lookup(f, lpn++);
+		struct rftl_ppa a = plan->ppas[i];
 		struct rftl_direct_queue *q =
 			direct_queue(e, dispatcher, a.channel);
 		struct event_job *j = reserved;
@@ -1851,13 +1868,14 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 			struct rftl_direct_desc *d = q->entries + tail;
 
 			*d = (struct rftl_direct_desc){
-				.job = j, .host = h, .lpn = lpn - 1, .key = a.key,
+				.job = j, .host = h, .lpn = slba / width + i,
+				.key = a.key,
 				.mask = (~0ULL >> (64 - count)) << offset,
 				.arrival = arrival, .seq = seq,
 				.dispatcher = dispatcher, .epoch = e->epoch,
 				.lun = a.lun, .plane = a.plane,
 				.subpage = a.subpage, .frag_ord = frag++,
-				.fast = fast, .account = i == 0,
+				.fast = plan->fast, .account = i == 0,
 			};
 			smp_store_release(&q->tail, next);
 		}
@@ -1869,6 +1887,24 @@ static bool direct_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 	return true;
 }
 
+bool rftl_submit_direct(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes,
+			u64 arrival, u64 *target)
+{
+	struct rftl_engine *e = f ? f->engine : NULL;
+	struct rftl_direct_plan plan;
+	bool ok;
+
+	if (!e || !e->o.channel_local || !e->o.direct_channel_dispatch)
+		return rftl_submit(f, dispatcher, slba, bytes, arrival, target);
+	if (!direct_prepare(f, slba, bytes, &plan))
+		return false;
+	spin_lock(&e->admission_lock);
+	ok = direct_commit_locked(f, dispatcher, slba, bytes, arrival, target,
+				  &plan);
+	spin_unlock(&e->admission_lock);
+	return ok;
+}
+
 bool rftl_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 			u64 *target)
 {
@@ -1877,9 +1913,14 @@ bool rftl_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes,
 	u32 needed;
 	struct event_host *h;
 
-	if (e->o.direct_channel_dispatch)
-		return direct_submit_locked(f, dispatcher, slba, bytes, arrival,
-					    target);
+	if (e->o.direct_channel_dispatch) {
+		struct rftl_direct_plan plan;
+
+		if (!direct_prepare(f, slba, bytes, &plan))
+			return false;
+		return direct_commit_locked(f, dispatcher, slba, bytes, arrival,
+					    target, &plan);
+	}
 	if (rftl_validate(f, slba, bytes) != RFTL_OK)
 		return false;
 	needed = (slba % width + bytes / RFTL_SECTOR + width - 1) / width;
@@ -1912,10 +1953,30 @@ bool rftl_submit(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes, u64 ar
 {
 	bool ok;
 
+	if (f && f->engine && f->engine->o.direct_channel_dispatch)
+		return rftl_submit_direct(f, dispatcher, slba, bytes, arrival,
+					  target);
 	rftl_batch_lock(f);
 	ok = rftl_submit_locked(f, dispatcher, slba, bytes, arrival, target);
 	rftl_batch_unlock(f);
 	return ok;
+}
+
+void rftl_barrier(struct read_ftl *f)
+{
+	struct rftl_engine *e = f ? f->engine : NULL;
+
+	if (!e)
+		return;
+	spin_lock(&e->admission_lock);
+	rftl_barrier_locked(f);
+	spin_unlock(&e->admission_lock);
+}
+
+bool rftl_event_direct_dispatch(const struct read_ftl *f)
+{
+	return f && f->engine && f->engine->o.channel_local &&
+	       f->engine->o.direct_channel_dispatch;
 }
 
 static bool lookup_before(const struct event_job *a, const struct event_job *b)

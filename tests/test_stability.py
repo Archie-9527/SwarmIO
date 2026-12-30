@@ -173,6 +173,7 @@ static int batch_locked;
 #define rftl_backpressured(f) false
 #define rftl_batch_lock(f) do { assert(!batch_locked); batch_locked = 1; } while (0)
 #define rftl_batch_unlock(f) do { assert(batch_locked); batch_locked = 0; } while (0)
+static bool rftl_event_direct_dispatch(const void *f) { return false; }
 struct nvme_command { struct { u32 nsid; } common; };
 struct swarmio_dispatcher;
 struct swarmio_nvme_ns {

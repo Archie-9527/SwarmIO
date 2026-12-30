@@ -1057,19 +1057,31 @@ static bool __dispatch_sq_entry(int sqid, int sq_entry, size_t *io_size,
 	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine) {
 		struct read_ftl *ftl = vdev->ns[0].ftl;
 		bool admitted = true;
+		bool direct = rftl_event_direct_dispatch(ftl);
 
 #ifndef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
-		rftl_batch_lock(ftl);
+		if (!direct)
+			rftl_batch_lock(ftl);
 #endif
-		if (w->cqe.status || cmd->common.opcode == nvme_cmd_flush)
-			rftl_barrier_locked(ftl);
-		else
+		if (w->cqe.status || cmd->common.opcode == nvme_cmd_flush) {
+			if (direct)
+				rftl_barrier(ftl);
+			else
+				rftl_barrier_locked(ftl);
+		} else if (direct) {
+			admitted = rftl_submit_direct(ftl, dispatcher->id,
+					le64_to_cpu(cmd->rw.slba),
+					(le16_to_cpu(cmd->rw.length) + 1) * LBA_SIZE,
+					w->nsecs_target, &w->nsecs_target);
+		} else {
 			admitted = rftl_submit_locked(ftl, dispatcher->id,
 					le64_to_cpu(cmd->rw.slba),
 					(le16_to_cpu(cmd->rw.length) + 1) * LBA_SIZE,
 					w->nsecs_target, &w->nsecs_target);
+		}
 #ifndef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
-		rftl_batch_unlock(ftl);
+		if (!direct)
+			rftl_batch_unlock(ftl);
 #endif
 		if (!admitted)
 			return false; /* No admission, retry the same SQ slot. */
@@ -1267,7 +1279,13 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 	num_proc = min(num_proc, NR_MAX_FETCH_SQE);
 #endif
 #ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
-	rftl_batch_lock(vdev->ns[0].ftl);
+	{
+		bool direct = vdev->ns[0].ftl &&
+			      rftl_event_direct_dispatch(vdev->ns[0].ftl);
+
+		if (!direct)
+			rftl_batch_lock(vdev->ns[0].ftl);
+	}
 #endif
 	for (seq = 0; seq < num_proc; seq++) {
 		size_t io_size;
@@ -1281,7 +1299,9 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 	}
 
 #ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE
-	rftl_batch_unlock(vdev->ns[0].ftl);
+	if (!(vdev->ns[0].ftl &&
+	      rftl_event_direct_dispatch(vdev->ns[0].ftl)))
+		rftl_batch_unlock(vdev->ns[0].ftl);
 #endif
 	latest_db = (old_db + seq) % sq->queue_size;
 

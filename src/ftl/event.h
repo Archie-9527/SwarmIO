@@ -141,6 +141,10 @@ bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 byte
 			u64 *target);
 bool rftl_submit(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 		 u64 *target);
+bool rftl_submit_direct(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes,
+			u64 arrival, u64 *target);
+void rftl_barrier(struct read_ftl *ftl);
+bool rftl_event_direct_dispatch(const struct read_ftl *ftl);
 void rftl_advance(struct read_ftl *ftl, u64 now);
 u32 rftl_output_bytes(const struct read_ftl *ftl, u64 sectors);
 #endif
