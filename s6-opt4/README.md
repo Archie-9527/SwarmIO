@@ -48,6 +48,8 @@ python3 -B s6-opt4/go.py plan \
 
 `plan` 逐 profile 打印 `roles=D+W+N+C`、CPU 列表、DSA 设备数、每组 WQ/优先级、每设备总深度、句柄/池/有效区、直投队列数和回读键。没有提供某 profile 必需的 CPU 列表时，该行打印 `NEEDS_TOPOLOGY` 并继续检查其他 profile，不会操作设备。
 
+plan 使用 8 个 NAND CPU（`9-16`）时，会自动取前 4 个（`9-12`）评估 `local4_opt4_n4*` profile，因此一条命令可覆盖 4N 和 8N 矩阵；实际 `load` 仍要求 NAND CPU 数量与 profile 的 `nand_workers` 严格匹配。
+
 ## 3. 加载、回读与绑定
 
 先确认旧实例已经排空并卸载。下面示例使用 8 个独立 NAND owner 和独立协调线程，结果不覆盖测试数据（`preload=existing`，`valid_bytes=268435456`）：

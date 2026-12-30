@@ -133,6 +133,12 @@ def apply_topology(values, args, for_plan=False):
         'enable_direct_channel_dispatch', 'enable_owner_lookup_flush',
         'enable_event_batch', 'event_engine', 'ftl_timing_engine')}
     nand = int(values['nand_workers'])
+    if (for_plan and flags['enable_dedicated_nand_workers'] == '1' and
+            len(n_cpus) > nand):
+        # A plan for an 8-owner topology also covers 4-owner profiles: take
+        # the first N physical CPUs for each profile's required owner count.
+        n_cpus = set(sorted(n_cpus)[:nand])
+        values['nand_worker_cpus'] = ','.join(str(c) for c in sorted(n_cpus))
     if flags['enable_dedicated_nand_workers'] == '1':
         require(flags['event_engine'] == 'channel_local' and
                 flags['ftl_timing_engine'] == 'event_driven',
@@ -195,7 +201,7 @@ def plan(args):
         for name in profiles:
             try:
                 cfg = settings(tree, name, args, for_plan=True)
-            except ValueError as err:
+            except (ValueError, RuntimeError) as err:
                 print(f'{name} NEEDS_TOPOLOGY: {err}', flush=True)
                 continue
             n_su = int(cfg['num_service_units'])
