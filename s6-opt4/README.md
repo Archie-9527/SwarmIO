@@ -148,3 +148,4 @@ sudo bash scripts/load.sh --unload
 - 扩大 W（W12_4/W12_8）、缩小描述符预算（D15）、固定 N 加 W/W21 都由 `--workers-per-su`、`--num-dma-descs-per-worker` 和 profile 组合；X25 需要 `--dsa-num-devs 2 --num-service-units 8 --workers-per-su 1`，若机器没有第二台可用 DSA 则跳过，不要伪造 DSA 数量。
 - 直投第一版仍依赖 `owner_lookup_flush` 与 `event_batch`；非法组合由内核和本工具明确拒绝。
 - `P4` 的 LOOKUP 有序段归并（`enable_lookup_run_merge`）和完成流/发布融合（`enable_fused_completion_publish`）按任务书须在 P0–P3 通过后按服务器测量决定；本版本没有实现这两个开关，也不接受这两个模块参数。本版本只包含 P0–P3。20 MIOPS 是研究目标，不构成验收保证。
+- 诊断已覆盖直投准备/锁等待/持锁、LOOKUP 三类路径和每窗口 I/O 汇总；逐窗口 D 批长/背压时长、逐代号 N 输入/空窗/偏斜、W 的专用 DMA/target/CQ 重试累计尚未补齐，详见 `docs/read-ftl-stage2-opt4.zh-CN.md`。
