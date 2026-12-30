@@ -39,6 +39,11 @@ execution = ('event_parallel_channels', 'event_pool_backpressure', 'event_measur
              'enable_dedicated_coordinator')
 profiles = dict(variants())
 profiles['stage1'] = dict(profiles['legacy'], mapping_mode='arithmetic')
+PLAN_PROFILES = (
+    'local4_opt3_all', 'local4_opt4_owner_flush', 'local4_opt4_direct',
+    'local4_opt4_c', 'local4_opt4_n4', 'local4_opt4_n4_c',
+    'local4_opt4_n8_c', 'local4_opt4_n8_incoming',
+)
 
 
 def parse_cpus(text):
@@ -196,27 +201,35 @@ def settings(tree, name, args=None, pattern=False, tr=4000, for_plan=False):
 
 
 def plan(args):
+    want = (set(args.profile) if args.profile else
+            (set(profiles) if args.all else set(PLAN_PROFILES)))
+    shown = failed = 0
     with tempfile.TemporaryDirectory() as tmp:
         tree = bl.stage(branch, Path(tmp))
         for name in profiles:
             try:
                 cfg = settings(tree, name, args, for_plan=True)
             except (ValueError, RuntimeError) as err:
-                print(f'{name} NEEDS_TOPOLOGY: {err}', flush=True)
+                failed += 1
+                if name in want or args.verbose:
+                    print(f'{name} NEEDS_TOPOLOGY: {err}', flush=True)
                 continue
+            if name not in want:
+                continue
+            shown += 1
             n_su = int(cfg['num_service_units'])
             w_count = n_su * int(cfg['num_workers_per_service_unit'])
             nand = int(cfg['nand_workers'])
             coordinator = int(cfg['enable_dedicated_coordinator'])
-            dw = (cfg['dispatcher_cpus'] + ',' + cfg['dma_worker_cpus']
-                  if cfg['dispatcher_cpus'] else 'legacy:' + cfg['cpus'])
-            print(f"{name} engine={cfg['event_engine']} policy={cfg['channel_schedule_policy']} "
-                  f"roles=D{n_su}+W{w_count}+N{nand}+C{coordinator} "
-                  f"cpus=D[{cfg['dispatcher_cpus'] or 'legacy'}] W[{cfg['dma_worker_cpus'] or 'legacy'}] "
-                  f"N[{cfg['nand_worker_cpus']}] C[{cfg['coordinator_cpu']}] "
+            print(f"{name:28s} roles=D{n_su}+W{w_count}+N{nand}+C{coordinator} "
+                  f"cpus={cfg['dispatcher_cpus'] or 'legacy'}/"
+                  f"{cfg['dma_worker_cpus'] or 'legacy'}/"
+                  f"{cfg['nand_worker_cpus'] or '-'}/{cfg['coordinator_cpu']} "
                   f"owner_flush={cfg['enable_owner_lookup_flush']} "
                   f"direct={cfg['enable_direct_channel_dispatch']} "
-                  f"workers_req={cfg['event_workers']} nand={cfg['nand_workers']}")
+                  f"workers_req={cfg['event_workers']}")
+            if not args.verbose:
+                continue
             total_wq = int(cfg['dsa_num_grps_per_dev']) * sum(
                 int(x) for x in cfg['dsa_wq_sizes'].split(','))
             channels = int(cfg['num_channels'])
@@ -231,6 +244,9 @@ def plan(args):
                   f"enable_owner_lookup_flush,enable_direct_channel_dispatch,"
                   f"enable_dedicated_nand_workers,nand_workers,"
                   f"enable_dedicated_coordinator,role_cpu_map,event_owner_cpus")
+    print(f'plan: validated {len(profiles)} profiles, shown {shown}, '
+          f'needs_topology {failed}; --all shows all, --profile NAME selects, '
+          f'--verbose adds DSA/WQ details')
 
 
 def test_snapshot():
@@ -404,6 +420,14 @@ def main():
         p = sub.add_parser(action)
         if action in ('plan', 'load'):
             add_topology_args(p)
+        if action=='plan':
+            group = p.add_mutually_exclusive_group()
+            group.add_argument('--all', action='store_true',
+                               help='显示全部 profile（默认只显示 8 个 Opt4 关键对照）')
+            group.add_argument('--profile', action='append', choices=profiles,
+                               help='只显示指定 profile，可重复')
+            p.add_argument('--verbose', action='store_true',
+                           help='附加 DSA/WQ 容量和回读键详情')
         if action=='load':
             p.add_argument('profile',choices=profiles)
             p.add_argument('--pattern-256m',action='store_true',help='覆盖测试数据区前 256 MiB，默认保留已有数据')

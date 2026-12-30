@@ -50,6 +50,8 @@ python3 -B s6-opt4/go.py plan \
 
 plan 使用 8 个 NAND CPU（`9-16`）时，会自动取前 4 个（`9-12`）评估 `local4_opt4_n4*` profile，因此一条命令可覆盖 4N 和 8N 矩阵；实际 `load` 仍要求 NAND CPU 数量与 profile 的 `nand_workers` 严格匹配。
 
+默认 plan 只显示 8 个关键 Opt4 对照 profile，每个一行；完整校验仍会跑完全部 profile。需要完整清单加 `--all`，只看某一项加 `--profile local4_opt4_n8_c`（可重复），需要 DSA/WQ 详情加 `--verbose`。
+
 ## 3. 加载、回读与绑定
 
 先确认旧实例已经排空并卸载。下面示例使用 8 个独立 NAND owner 和独立协调线程，结果不覆盖测试数据（`preload=existing`，`valid_bytes=268435456`）：
