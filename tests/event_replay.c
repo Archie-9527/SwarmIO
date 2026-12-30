@@ -34,6 +34,35 @@ static double seconds(void)
 	return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+static void opt3_options(struct rftl_options *o)
+{
+#ifdef OPT2_HAVE_OPTIONS
+#ifdef OPT3_COMPLETION_PRIVATE_SORT
+	o->completion_mode = RFTL_COMPLETION_PRIVATE_SORT;
+#endif
+#ifdef OPT3_COMPLETION_PRIVATE_MERGE
+	o->completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+#endif
+#ifdef OPT3_BULK_RECLAIM
+	o->bulk_reclaim = true;
+#endif
+#ifdef OPT3_LOOKUP_ORDERED
+	o->lookup_ordered_append = true;
+#endif
+#ifdef OPT3_LOCAL_ACCOUNTING
+	o->local_accounting = true;
+#endif
+#ifdef OPT3_FAST_POLL
+	o->generation_fast_poll = true;
+#endif
+#ifdef OPT3_PCIE_CROSS
+	o->pcie_cross_ready_batch = true;
+#endif
+#else
+	(void)o;
+#endif
+}
+
 static void record(FILE *out, struct read_ftl *f, u32 n,
 		   struct rftl_event_stats *s)
 {
@@ -72,6 +101,7 @@ static void random_read(FILE *out, u32 mode, u32 limit)
 	double start, elapsed;
 
 	o.event_driven = true;
+	opt3_options(&o);
 #ifdef OPT2_FASTPATH
 #ifdef OPT2_HAVE_OPTIONS
 	o.single_page_fastpath = true;
@@ -150,6 +180,7 @@ static void mixed(FILE *out, u32 seed)
 	g.layout = seed % 4;
 	g.nand_output_granularity_bytes = 512 << (seed % 6);
 	o.event_driven = true;
+	opt3_options(&o);
 	o.ready_first = seed % 3 != 0;
 	o.enable_channel_backfill = seed % 3 == 2;
 	o.enable_nand_pipeline = flags & 8;

@@ -108,6 +108,10 @@ int main(void) {
     assert(strstr(out.buf, "event_engine=global event_channel_assignment=static event_workers=0"));
     assert(strstr(out.buf, "enable_single_page_fastpath=0 enable_event_batch=0 event_batch_size=128"));
     assert(strstr(out.buf, "enable_pcie_batch=0 event_pcie_batch_size=32 event_profile=0"));
+    assert(strstr(out.buf, "completion_mode=shared_sort bulk_reclaim=0 lookup_ordered_append=0"));
+    assert(strstr(out.buf, "generation_fast_poll=0 pcie_cross_ready_batch=0"));
+    assert(strstr(out.buf, "completion_lock_calls="));
+    assert(strstr(out.buf, "heap_overflow=0"));
     assert(strstr(out.buf, "timestamps="));
     assert(strstr(out.buf, "issue_checks=1 ready_checks=1"));
     assert(strstr(out.buf, "advance_calls=1 advance_ns=0 detach_ns=0"));
@@ -291,7 +295,7 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual(load["preload"], "existing")
                 self.assertEqual(load["dsa_wq_sizes"], "2,30")
                 groups[path.stem] = load
-            self.assertEqual(len(groups), 27)
+            self.assertEqual(len(groups), 35)
             for a, b, key in [
                 ("legacy", "event", "ftl_timing_engine"),
                 ("event", "ready", "channel_schedule_policy"),
@@ -319,6 +323,16 @@ class LoadTests(unittest.TestCase):
             self.assertEqual(groups["local4"]["event_engine"], "channel_local")
             self.assertEqual(groups["local4"]["event_workers"], "4")
             self.assertEqual(groups["local4_all"]["enable_channel_backfill"], "1")
+            for a, b, key in [
+                ("local4_all", "local4_opt3_private_sort", "completion_mode"),
+                ("local4_all", "local4_opt3_private_merge", "completion_mode"),
+                ("local4_all", "local4_opt3_bulk_reclaim", "bulk_reclaim"),
+                ("local4_all", "local4_opt3_lookup_ordered", "lookup_ordered_append"),
+                ("local4_all", "local4_opt3_local_accounting", "local_accounting"),
+                ("local4_all", "local4_opt3_fast_poll", "generation_fast_poll"),
+                ("local4_all", "local4_opt3_pcie_cross", "pcie_cross_ready_batch"),
+            ]:
+                self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, {key})
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
     def test_config_and_override(self):
@@ -447,9 +461,17 @@ class StageOneCounters(unittest.TestCase):
                     "hits=0 inflight=0 channel_bytes=16384\n"
                     "array_bytes=16384 requested_bytes=512 model_latency_ns=20000\n"
                     f"submitted={n} completed={n} retries=0\n"
-                    f"data_hits={hits} data_misses=1 fill_bytes=16384\n")
+                    f"data_hits={hits} data_misses=1 fill_bytes=16384\n"
+                    f"timestamps={2*n} profile_admit_ns={3*n} profile_admit_calls={n}\n"
+                    f"peak_pending_at_boundary={5*n} peak_active_at_boundary={n}\n"
+                    f"completion_lock_calls={7*n} completion_records_private={n}\n")
 
         s, mode = counters(event_snapshot(1, 0), event_snapshot(3, 2), 2, 512, 0)
         self.assertEqual((mode, s["channel_read_amp"], s["data_hits"]), ("delta", 0, 2))
+        self.assertEqual((s["timestamps"], s["profile_admit_ns"],
+                          s["profile_admit_calls"], s["completion_lock_calls"],
+                          s["completion_records_private"]), (4, 6, 2, 14, 2))
+        self.assertEqual((s["peak_pending_at_boundary"],
+                          s["peak_active_at_boundary"]), (15, 3))
         s, mode = counters(event_snapshot(1, 0), event_snapshot(2, 1), 2, 512, 0)
         self.assertEqual((mode, s["array_read_amp"], s["data_hits"]), ("post", 16, 1))

@@ -49,14 +49,18 @@ enum step {
  * 32 KiB logical-page fill masks can occupy every bit of fill. */
 #define RFTL_JOB_FASTPAGE (~0ULL)
 #define RFTL_JOB_SUBPAGE_MASK 0xffffffffULL
+#define RFTL_HOST_SINGLE_FRAGMENT 1U
 
 struct event_host {
-	u64 arrival, *target, ready, slba, epoch;
-	u32 remaining, bytes, dispatcher;
+	u64 arrival, *target, ready;
+	/* The key fields are read-only request data until all fragments are
+	 * admitted, then carry the ordered completion key. */
+	union { u64 slba; u64 comp_gen_time; };
+	union { u64 epoch; u64 comp_seq; };
+	u32 remaining, bytes;
+	union { u32 dispatcher; u32 comp_channel; };
+	u32 flags;
 	struct event_host *next;
-	/* Channel-local completion records reuse slba/epoch/dispatcher/next after
-	 * all fragments have been admitted: generation time, peer position,
-	 * channel and the completion/done/returned list link respectively. */
 };
 
 struct reg_slot {
@@ -67,7 +71,8 @@ struct reg_slot {
 
 struct event_job {
 	u64 when, order, lpn, mask, fill, key, sectors, requested;
-	u64 admitted, ready, epoch, batch;
+	union { u64 admitted; u64 output_start; };
+	u64 ready, epoch, batch;
 	u32 dispatcher, channel, lun, plane, fragments;
 	enum step step;
 	struct event_host *host;
@@ -112,7 +117,20 @@ struct event_clock {
 	struct event_job *lookup_head, *lookup_tail;
 	struct event_job *pending_head, *pending_tail;
 	struct event_job *free_jobs;
+	struct event_job *free_jobs_tail;
+	struct event_host *comp_head, *comp_tail;
+	u32 pending_count;
+	u32 free_count;
+	bool pending_ordered;
+	u64 pending_last_when, pending_last_order;
+	u32 released;
 	struct rftl_event_stats *stats;
+};
+
+struct completion_cursor {
+	struct event_host *node;
+	u32 channel;
+	bool slow;
 };
 
 struct event_bus {
@@ -134,6 +152,7 @@ struct rftl_engine {
 	struct event_job *pool, **heap, **pages, **fills;
 	struct event_job **local_heaps;
 	struct event_clock *clocks;
+	struct completion_cursor *comp_heap;
 	struct event_host *requests;
 	struct event_bus *bus;
 	struct die_state *dies;
@@ -151,8 +170,9 @@ struct rftl_engine {
 	struct event_host *free_hosts, *incoming, *incoming_tail;
 	struct event_host *done, *done_tail, *returned, *returned_tail;
 	struct event_host *comp_head, *comp_tail;
+	u64 *worker_start_ns, *worker_end_ns;
 	u32 credits, released, help_hint, resume_credits;
-	bool paused;
+	bool paused, quiescing;
 	u32 epoch;
 	u32 page_buckets, channels;
 	/* Channel-local conservative windows. The clock owner closes a window,
@@ -186,8 +206,9 @@ static u64 layout(struct rftl_engine *e, struct read_ftl *f, char *base)
 	ARRAY(requests, n);
 	ARRAY(heap, n + channels + 1);
 	if (e->o.channel_local) {
-		ARRAY(local_heaps, channels * (n + 1));
+		ARRAY(local_heaps, channels * (n + 2));
 		ARRAY(clocks, channels);
+		ARRAY(comp_heap, channels + 2);
 	}
 	ARRAY(pages, n);
 	ARRAY(fills, n);
@@ -229,7 +250,8 @@ void rftl_event_reset(struct read_ftl *f)
 	e->cache.data.random_state = e->cache.map.random_state = 42;
 	e->epoch = 0;
 	e->calendar.heap = e->heap;
-	e->calendar.capacity = e->o.event_pool_entries + channels + 1;
+	/* The array has `n + channels + 1` pointers, index zero is unused. */
+	e->calendar.capacity = e->o.event_pool_entries + channels;
 	e->calendar.count = 0;
 	e->calendar.lookup_count = 0;
 	e->calendar.channel = 0;
@@ -237,12 +259,17 @@ void rftl_event_reset(struct read_ftl *f)
 	e->calendar.sequence = 0;
 	e->calendar.lookup_head = e->calendar.lookup_tail = NULL;
 	e->calendar.pending_head = e->calendar.pending_tail = NULL;
+	e->calendar.pending_count = 0;
+	e->calendar.pending_ordered = true;
+	e->calendar.free_jobs_tail = NULL;
+	e->calendar.comp_head = e->calendar.comp_tail = NULL;
+	e->calendar.released = 0;
 	for (i = 0; i < channels; i++) {
 		struct event_clock *c = e->clocks ? e->clocks + i : NULL;
 
 		if (c) {
 			c->heap = e->local_heaps +
-				  (u64)i * (e->o.event_pool_entries + 1);
+				  (u64)i * (e->o.event_pool_entries + 2);
 			c->capacity = e->o.event_pool_entries + 1;
 			c->count = 0;
 			c->lookup_count = 0;
@@ -252,6 +279,12 @@ void rftl_event_reset(struct read_ftl *f)
 			c->lookup_head = c->lookup_tail = NULL;
 			c->pending_head = c->pending_tail = NULL;
 			c->free_jobs = NULL;
+			c->free_jobs_tail = NULL;
+			c->comp_head = c->comp_tail = NULL;
+			c->pending_count = 0;
+			c->free_count = 0;
+			c->pending_ordered = true;
+			c->released = 0;
 		}
 	}
 	e->page_buckets = e->o.channel_local ?
@@ -272,6 +305,10 @@ void rftl_event_reset(struct read_ftl *f)
 	e->window_time = 0;
 	if (e->worker_generation)
 		memset(e->worker_generation, 0, e->o.worker_count * sizeof(u32));
+	if (e->worker_start_ns)
+		memset(e->worker_start_ns, 0, e->o.worker_count * sizeof(u64));
+	if (e->worker_end_ns)
+		memset(e->worker_end_ns, 0, e->o.worker_count * sizeof(u64));
 	e->credits = e->o.event_pool_entries;
 	e->free_jobs = NULL;
 	for (i = 0; i < e->o.event_pool_entries; i++) {
@@ -293,6 +330,35 @@ void rftl_event_reset(struct read_ftl *f)
 	spin_unlock(&e->clock_lock);
 }
 
+void rftl_event_quiesce(struct read_ftl *f, bool on)
+{
+	struct rftl_engine *e = f ? f->engine : NULL;
+
+	if (!e)
+		return;
+	spin_lock(&e->local_lock);
+	WRITE_ONCE(e->quiescing, on);
+	spin_unlock(&e->local_lock);
+}
+
+bool rftl_event_is_local(const struct read_ftl *f)
+{
+	return f && f->engine && f->engine->o.channel_local;
+}
+
+bool rftl_event_local_quiesced(const struct read_ftl *f)
+{
+	struct rftl_engine *e = f ? f->engine : NULL;
+	bool idle;
+
+	if (!e || !e->o.channel_local)
+		return true;
+	spin_lock(&e->local_lock);
+	idle = !e->window_active && !e->local_coordinating;
+	spin_unlock(&e->local_lock);
+	return idle;
+}
+
 int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start, u64 bytes)
 {
 	struct rftl_engine *e;
@@ -309,7 +375,11 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 				       o->enable_dram_contention || o->enable_dram_fill_merge ||
 				       o->reserved || o->channel_local ||
 				       o->single_page_fastpath || o->event_batch ||
-				       o->pcie_batch || o->profile_events ?
+				       o->pcie_batch || o->profile_events ||
+				       o->bulk_reclaim || o->lookup_ordered_append ||
+				       o->local_accounting || o->generation_fast_poll ||
+				       o->pcie_cross_ready_batch ||
+				       o->completion_mode != RFTL_COMPLETION_SHARED_SORT ?
 			       -EINVAL :
 			       0;
 	if ((o->enable_channel_backfill && !o->ready_first) || !o->page_buffer_slots ||
@@ -322,6 +392,12 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 	    (o->enable_dram_cache || o->enable_l2p_cache || o->enable_dram_fill_merge ||
 	     o->enable_dram_timing || o->enable_dram_contention ||
 	     o->event_pool_entries < f->g.num_channels || o->worker_count > 64))
+		return -EINVAL;
+	if ((u32)o->completion_mode > RFTL_COMPLETION_PRIVATE_MERGE ||
+	    (!o->channel_local &&
+	     (o->completion_mode != RFTL_COMPLETION_SHARED_SORT || o->bulk_reclaim ||
+	      o->local_accounting || o->generation_fast_poll ||
+	      o->pcie_cross_ready_batch)))
 		return -EINVAL;
 
 	e = kvcalloc(1, sizeof(*e), GFP_KERNEL);
@@ -342,7 +418,12 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 	if (e->o.worker_count) {
 		e->worker_generation = kvcalloc(e->o.worker_count,
 						sizeof(*e->worker_generation), GFP_KERNEL);
-		if (!e->worker_generation) {
+		e->worker_start_ns = kvcalloc(e->o.worker_count,
+					      sizeof(*e->worker_start_ns), GFP_KERNEL);
+		e->worker_end_ns = kvcalloc(e->o.worker_count,
+					    sizeof(*e->worker_end_ns), GFP_KERNEL);
+		if (!e->worker_generation || !e->worker_start_ns ||
+		    !e->worker_end_ns) {
 			err = -ENOMEM;
 			goto fail;
 		}
@@ -392,6 +473,8 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 	return 0;
 fail:
 	kvfree(e->worker_generation);
+	kvfree(e->worker_start_ns);
+	kvfree(e->worker_end_ns);
 	kvfree(e);
 	return err;
 }
@@ -411,6 +494,8 @@ void rftl_event_destroy(struct read_ftl *f)
 		kvfree(e->memory);
 	}
 	kvfree(e->worker_generation);
+	kvfree(e->worker_start_ns);
+	kvfree(e->worker_end_ns);
 	kvfree(e);
 	f->engine = NULL;
 }
@@ -513,6 +598,15 @@ void rftl_event_snapshot(struct read_ftl *f, struct rftl_event_stats *out)
 			out->profile_arbitrate_calls += ls->profile_arbitrate_calls;
 			out->profile_commit_calls += ls->profile_commit_calls;
 			out->profile_publish_calls += ls->profile_publish_calls;
+			out->completion_lock_calls += ls->completion_lock_calls;
+			out->completion_records_shared += ls->completion_records_shared;
+			out->completion_records_private += ls->completion_records_private;
+			out->completion_records_slow += ls->completion_records_slow;
+			out->lookup_sort_comparisons += ls->lookup_sort_comparisons;
+			out->lookup_ordered_appends += ls->lookup_ordered_appends;
+			out->lookup_fallback_sorts += ls->lookup_fallback_sorts;
+			out->ppa_lookups += ls->ppa_lookups;
+			out->heap_overflow += ls->heap_overflow;
 			spin_unlock(&f->channels[i].lock);
 		}
 	}
@@ -572,7 +666,13 @@ static void local_stat_add(u64 *value, u64 *peak, long long delta)
 static inline void post_heap(struct event_clock *c, struct event_job *j, enum step step,
 			     u64 when)
 {
-	u32 i = ++c->count;
+	u32 i;
+
+	if (unlikely(c->count >= c->capacity)) {
+		c->stats->heap_overflow++;
+		return;
+	}
+	i = ++c->count;
 
 	j->step = step;
 	j->when = when;
@@ -703,6 +803,7 @@ static void publish_now(struct read_ftl *f)
 	if (!e->done)
 		return;
 	spin_lock(&f->pcie_lock);
+	e->stats.pcie_lock_calls++;
 	if (unlikely(e->o.pcie_batch)) {
 		while (e->done) {
 			u32 n = 0;
@@ -754,8 +855,9 @@ static void local_finish_fragments(struct read_ftl *f, struct event_job *j,
 	struct rftl_engine *e = f->engine;
 	/* Peer jobs joined to this transfer never ran output(); the primary
 	 * job's OUTPUT_DONE event supplies the ordering key for the whole chain. */
-	u64 gen_time = j->admitted;
+	u64 gen_time = j->output_start;
 	u64 pos = 0;
+	bool private_mode = e->o.completion_mode != RFTL_COMPLETION_SHARED_SORT;
 
 	while (j) {
 		struct event_host *h = j->host;
@@ -770,21 +872,41 @@ static void local_finish_fragments(struct read_ftl *f, struct event_job *j,
 		 * the peer-chain position in that primary OUTPUT_DONE event, which
 		 * is exactly the old finish_fragments release order. */
 		pos++;
+		if (private_mode && (h->flags & RFTL_HOST_SINGLE_FRAGMENT)) {
+			/* A single-fragment host belongs exclusively to this
+			 * Channel. Its completion record can be appended to the
+			 * Channel-private ordered stream without any shared lock
+			 * or shared atomic. */
+			h->ready = c->time;
+			h->comp_gen_time = gen_time;
+			h->comp_channel = c->channel;
+			h->comp_seq = pos;
+			h->remaining = 0;
+			h->next = NULL;
+			if (c->comp_tail)
+				c->comp_tail->next = h;
+			else
+				c->comp_head = h;
+			c->comp_tail = h;
+			c->stats->completion_records_private++;
+			goto release_job;
+		}
 		spin_lock(&e->completion_lock);
+		c->stats->completion_lock_calls++;
 		newer = c->time > h->ready ||
 			(c->time == h->ready &&
-			 (gen_time > h->slba ||
-			  (gen_time == h->slba &&
-			   c->channel > h->dispatcher)));
-		same = c->time == h->ready && gen_time == h->slba &&
-		       c->channel == h->dispatcher;
+			 (gen_time > h->comp_gen_time ||
+			  (gen_time == h->comp_gen_time &&
+			   c->channel > h->comp_channel)));
+		same = c->time == h->ready && gen_time == h->comp_gen_time &&
+		       c->channel == h->comp_channel;
 		if (newer || same) {
 			if (newer) {
 				h->ready = c->time;
-				h->slba = gen_time;
-				h->dispatcher = c->channel;
+				h->comp_gen_time = gen_time;
+				h->comp_channel = c->channel;
 			}
-			h->epoch = pos;
+			h->comp_seq = pos;
 		}
 		left = --h->remaining;
 		if (!left) {
@@ -794,12 +916,30 @@ static void local_finish_fragments(struct read_ftl *f, struct event_job *j,
 			else
 				e->comp_head = h;
 			e->comp_tail = h;
+			if (private_mode)
+				c->stats->completion_records_slow++;
+			else
+				c->stats->completion_records_shared++;
 		}
 		spin_unlock(&e->completion_lock);
+release_job:
 		j->peer = NULL;
-		j->next = c->free_jobs;
-		c->free_jobs = j;
-		__atomic_add_fetch(&e->released, 1, __ATOMIC_RELAXED);
+		if (e->o.bulk_reclaim) {
+			j->next = NULL;
+			if (c->free_jobs_tail)
+				c->free_jobs_tail->next = j;
+			else
+				c->free_jobs = j;
+			c->free_jobs_tail = j;
+			c->free_count++;
+		} else {
+			j->next = c->free_jobs;
+			c->free_jobs = j;
+		}
+		if (e->o.local_accounting)
+			c->released++;
+		else
+			__atomic_add_fetch(&e->released, 1, __ATOMIC_RELAXED);
 		j = next;
 	}
 }
@@ -905,6 +1045,7 @@ static void enqueue_page(struct read_ftl *f, struct event_job *j, struct event_c
 		if (j->ready == RFTL_JOB_FASTPAGE)
 			j->ready = 0;
 	} else {
+		e->stats.ppa_lookups++;
 		a = rftl_lookup(f, j->lpn);
 		j->key = a.key;
 		j->channel = a.channel;
@@ -964,7 +1105,12 @@ static void enqueue_page(struct read_ftl *f, struct event_job *j, struct event_c
 	b->tail = j;
 	b->dirty = true;
 	if (unlikely(e->o.channel_local)) {
-		local_stat_add(&e->stats.pending, &e->stats.peak_pending, 1);
+		if (e->o.local_accounting) {
+			if (++s->pending > s->peak_pending)
+				s->peak_pending = s->pending;
+		} else {
+			local_stat_add(&e->stats.pending, &e->stats.peak_pending, 1);
+		}
 	} else if (++s->pending > s->peak_pending) {
 		s->peak_pending = s->pending;
 	}
@@ -1076,7 +1222,7 @@ static void output(struct read_ftl *f, struct event_bus *b, struct event_job *j,
 	s->channel_busy_ns += duration;
 	s->channel_wait_ns += c->time - j->ready;
 	b->busy_until = c->time + duration;
-	j->admitted = c->time; /* no longer needed after issue; output key */
+	j->output_start = c->time; /* no longer needed after issue */
 	b->output_lun = j->lun;
 	if (d->array_free > c->time)
 		b->delta.overlap +=
@@ -1280,7 +1426,10 @@ static void transition(struct read_ftl *f, struct event_job *j, struct event_clo
 		j->reg->pins--;
 		wake_die(f, j);
 		if (unlikely(e->o.channel_local))
-			local_stat_add(&e->stats.active, &e->stats.peak_active, -1);
+			if (e->o.local_accounting)
+				s->active--;
+			else
+				local_stat_add(&e->stats.active, &e->stats.peak_active, -1);
 		else
 			s->active--;
 		if (!e->o.enable_dram_cache) {
@@ -1327,9 +1476,17 @@ static void commit_channel_now(struct rftl_engine *e, struct event_bus *b,
 	}
 	if (unlikely(e->o.channel_local)) {
 		if (d->issued) {
-			local_stat_add(&e->stats.pending, NULL, -(long long)d->issued);
-			local_stat_add(&e->stats.active, &e->stats.peak_active,
-				       (long long)d->issued);
+			if (e->o.local_accounting) {
+				s->pending -= d->issued;
+				s->active += d->issued;
+				if (s->active > s->peak_active)
+					s->peak_active = s->active;
+			} else {
+				local_stat_add(&e->stats.pending, NULL,
+					       -(long long)d->issued);
+				local_stat_add(&e->stats.active, &e->stats.peak_active,
+					       (long long)d->issued);
+			}
 		}
 	} else {
 		s->pending -= d->issued;
@@ -1489,7 +1646,8 @@ bool rftl_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes,
 	e->free_hosts = h->next;
 	*h = (struct event_host){
 		.arrival = arrival, .target = target, .remaining = needed, .bytes = bytes,
-		.slba = slba, .epoch = e->epoch, .dispatcher = dispatcher
+		.slba = slba, .epoch = e->epoch, .dispatcher = dispatcher,
+		.flags = needed == 1 ? RFTL_HOST_SINGLE_FRAGMENT : 0
 	};
 	*target = 0;
 	e->credits -= needed;
@@ -1521,11 +1679,14 @@ static bool lookup_before(const struct event_job *a, const struct event_job *b)
 	return a->order < b->order;
 }
 
-static struct event_job *lookup_merge(struct event_job *a, struct event_job *b)
+static struct event_job *lookup_merge(struct event_job *a, struct event_job *b,
+				      struct event_job **tail_out,
+				      struct rftl_event_stats *s)
 {
 	struct event_job head = {}, *tail = &head;
 
 	while (a && b) {
+		s->lookup_sort_comparisons++;
 		if (lookup_before(a, b)) {
 			tail->next = a;
 			a = a->next;
@@ -1536,10 +1697,18 @@ static struct event_job *lookup_merge(struct event_job *a, struct event_job *b)
 		tail = tail->next;
 	}
 	tail->next = a ? a : b;
+	if (tail_out) {
+		struct event_job *last = tail->next;
+
+		while (last && last->next)
+			last = last->next;
+		*tail_out = last ? last : tail;
+	}
 	return head.next;
 }
 
-static struct event_job *lookup_sort(struct event_job *head)
+static struct event_job *lookup_sort(struct event_job *head,
+				     struct rftl_event_stats *s)
 {
 	struct event_job *slow, *fast, *left, *right;
 
@@ -1553,9 +1722,9 @@ static struct event_job *lookup_sort(struct event_job *head)
 	}
 	right = slow->next;
 	slow->next = NULL;
-	left = lookup_sort(head);
-	right = lookup_sort(right);
-	return lookup_merge(left, right);
+	left = lookup_sort(head, s);
+	right = lookup_sort(right, s);
+	return lookup_merge(left, right, NULL, s);
 }
 
 static void schedule_lookup(struct rftl_engine *e, struct event_clock *c, struct event_job *j,
@@ -1573,21 +1742,54 @@ static void schedule_lookup(struct rftl_engine *e, struct event_clock *c, struct
 		c->pending_tail->next = j;
 	else
 		c->pending_head = j;
+	if (c->pending_tail && c->pending_ordered && lookup_before(j, c->pending_tail))
+		c->pending_ordered = false;
 	c->pending_tail = j;
+	c->pending_last_when = j->when;
+	c->pending_last_order = j->order;
+	c->pending_count++;
 }
 
 static void flush_lookup_batch(struct rftl_engine *e, struct event_clock *c)
 {
-	struct event_job *list, *p;
-	u32 count = 0;
+	struct event_job *list, *tail, *merged;
+	u32 count;
+	bool ordered = c->pending_ordered && e->o.lookup_ordered_append;
 
 	if (!c->pending_head)
 		return;
-	list = lookup_sort(c->pending_head);
+	count = c->pending_count;
+	list = c->pending_head;
+	tail = c->pending_tail;
 	c->pending_head = c->pending_tail = NULL;
-	for (p = list; p; p = p->next)
-		count++;
-	c->lookup_head = lookup_merge(c->lookup_head, list);
+	c->pending_count = 0;
+	if (ordered) {
+		c->stats->lookup_ordered_appends += count;
+		if (!c->lookup_head) {
+			c->lookup_head = list;
+			c->lookup_tail = tail;
+		} else if (!lookup_before(list, c->lookup_tail)) {
+			c->lookup_tail->next = list;
+			c->lookup_tail = tail;
+		} else {
+			merged = lookup_merge(c->lookup_head, list, &tail,
+					      c->stats);
+			c->lookup_head = merged;
+			c->lookup_tail = tail;
+			c->stats->lookup_fallback_sorts++;
+		}
+	} else {
+		if (e->o.lookup_ordered_append)
+			c->stats->lookup_fallback_sorts++;
+		list = lookup_sort(list, c->stats);
+		tail = list;
+		while (tail->next)
+			tail = tail->next;
+		merged = lookup_merge(c->lookup_head, list, &tail, c->stats);
+		c->lookup_head = merged;
+		c->lookup_tail = tail;
+	}
+	c->pending_ordered = true;
 	c->lookup_count += count;
 	c->stats->lookup_batches++;
 	c->stats->lookup_batch_items += count;
@@ -1665,6 +1867,7 @@ static void admit(struct read_ftl *f, struct event_host *h)
 					 .batch = h->arrival, .dispatcher = h->dispatcher,
 					 .mask = (~0ULL >> (64 - count)) << offset };
 		if (fast || e->o.channel_local) {
+			e->stats.ppa_lookups++;
 			a = rftl_lookup(f, lpn);
 			j->key = a.key;
 			j->channel = a.channel;
@@ -1701,7 +1904,17 @@ static void release_credits(struct read_ftl *f)
 	u32 released;
 	u64 start = profile_start(e);
 
-	released = __atomic_exchange_n(&e->released, 0, __ATOMIC_RELAXED);
+	if (e->o.local_accounting) {
+		u32 i;
+
+		released = 0;
+		for (i = 0; i < e->channels; i++) {
+			released += e->clocks[i].released;
+			e->clocks[i].released = 0;
+		}
+	} else {
+		released = __atomic_exchange_n(&e->released, 0, __ATOMIC_RELAXED);
+	}
 	if (!released && !e->returned)
 		return;
 	spin_lock(&e->admission_lock);
@@ -1787,7 +2000,25 @@ static void reclaim_local_jobs(struct rftl_engine *e)
 
 	for (i = 0; i < e->channels; i++) {
 		struct event_job *j = e->clocks[i].free_jobs;
+		u32 count = 0;
 
+		if (e->o.bulk_reclaim && j) {
+			struct event_job *tail = e->clocks[i].free_jobs_tail;
+
+			e->clocks[i].free_jobs = NULL;
+			e->clocks[i].free_jobs_tail = NULL;
+			if (!tail) {
+				tail = j;
+				while (tail->next)
+					tail = tail->next;
+			}
+			tail->next = e->free_jobs;
+			e->free_jobs = j;
+			e->stats.reclaim_jobs += e->clocks[i].free_count;
+			e->stats.bulk_reclaims++;
+			e->clocks[i].free_count = 0;
+			continue;
+		}
 		e->clocks[i].free_jobs = NULL;
 		while (j) {
 			struct event_job *next = j->next;
@@ -1795,7 +2026,9 @@ static void reclaim_local_jobs(struct rftl_engine *e)
 			j->next = e->free_jobs;
 			e->free_jobs = j;
 			j = next;
+			count++;
 		}
+		e->stats.reclaim_jobs += count;
 	}
 }
 
@@ -1855,18 +2088,20 @@ static bool local_completion_before(const struct event_host *a,
 {
 	if (a->ready != b->ready)
 		return a->ready < b->ready;
-	if (a->slba != b->slba)
-		return a->slba < b->slba;
-	if (a->dispatcher != b->dispatcher)
-		return a->dispatcher < b->dispatcher;
-	return a->epoch < b->epoch;
+	if (a->comp_gen_time != b->comp_gen_time)
+		return a->comp_gen_time < b->comp_gen_time;
+	if (a->comp_channel != b->comp_channel)
+		return a->comp_channel < b->comp_channel;
+	return a->comp_seq < b->comp_seq;
 }
 
-static struct event_host *completion_merge(struct event_host *a, struct event_host *b)
+static struct event_host *completion_merge(struct event_host *a, struct event_host *b,
+					   struct rftl_event_stats *s)
 {
 	struct event_host head = {}, *tail = &head;
 
 	while (a && b) {
+		s->completion_sort_comparisons++;
 		if (local_completion_before(a, b)) {
 			tail->next = a;
 			a = a->next;
@@ -1880,7 +2115,8 @@ static struct event_host *completion_merge(struct event_host *a, struct event_ho
 	return head.next;
 }
 
-static struct event_host *completion_sort(struct event_host *head)
+static struct event_host *completion_sort(struct event_host *head,
+					  struct rftl_event_stats *s)
 {
 	struct event_host *slow, *fast, *left, *right;
 
@@ -1894,28 +2130,154 @@ static struct event_host *completion_sort(struct event_host *head)
 	}
 	right = slow->next;
 	slow->next = NULL;
-	left = completion_sort(head);
-	right = completion_sort(right);
-	return completion_merge(left, right);
+	left = completion_sort(head, s);
+	right = completion_sort(right, s);
+	return completion_merge(left, right, s);
 }
 
-/* All owners append to one completion list; the coordinator sorts it by the
- * original equal-time event order (generation timestamp, Channel, peer order)
- * before publishing. Sorting once per window avoids a global heap in the hot
- * per-Channel path. */
+static bool completion_cursor_before(struct rftl_engine *e,
+				     const struct completion_cursor *a,
+				     const struct completion_cursor *b)
+{
+	e->stats.completion_merge_comparisons++;
+	return local_completion_before(a->node, b->node);
+}
+
+static void completion_cursor_push(struct rftl_engine *e, u32 *count,
+				   struct event_host *node, u32 channel, bool slow)
+{
+	struct completion_cursor cur = { .node = node, .channel = channel, .slow = slow };
+	u32 i = ++*count;
+
+	while (i > 1 &&
+	       completion_cursor_before(e, &cur, e->comp_heap + i / 2)) {
+		e->comp_heap[i] = e->comp_heap[i / 2];
+		i /= 2;
+	}
+	e->comp_heap[i] = cur;
+}
+
+static struct completion_cursor completion_cursor_pop(struct rftl_engine *e, u32 *count)
+{
+	struct completion_cursor first = e->comp_heap[1];
+	struct completion_cursor last = e->comp_heap[(*count)--];
+	u32 i = 1;
+
+	while (2 * i <= *count) {
+		u32 child = 2 * i;
+
+		if (child < *count &&
+		    completion_cursor_before(e, e->comp_heap + child + 1,
+					     e->comp_heap + child))
+			child++;
+		if (!completion_cursor_before(e, e->comp_heap + child, &last))
+			break;
+		e->comp_heap[i] = e->comp_heap[child];
+		i = child;
+	}
+	e->comp_heap[i] = last;
+	return first;
+}
+
+static struct event_host *local_completion_kmerge(struct read_ftl *f,
+						  struct event_host *slow)
+{
+	struct rftl_engine *e = f->engine;
+	struct event_host *head = NULL, *tail = NULL;
+	u32 count = 0, i;
+
+	for (i = 0; i < e->channels; i++) {
+		struct event_clock *c = e->clocks + i;
+		struct event_host *node = c->comp_head;
+
+		c->comp_head = c->comp_tail = NULL;
+		if (node)
+			completion_cursor_push(e, &count, node, i, false);
+	}
+	if (slow)
+		completion_cursor_push(e, &count, slow, 0, true);
+	while (count) {
+		struct completion_cursor cur = completion_cursor_pop(e, &count);
+		struct event_host *node = cur.node;
+		struct event_host *next = node->next;
+
+		node->next = NULL;
+		if (tail)
+			tail->next = node;
+		else
+			head = node;
+		tail = node;
+		if (next)
+			completion_cursor_push(e, &count, next, cur.channel,
+					       cur.slow);
+	}
+	return head;
+}
+
+/* completion_mode chooses between the Opt2 shared-lock/sort path and two
+ * Opt3 paths: private per-Channel streams plus a global sort, or private
+ * streams plus an ordered k-way merge. */
 static void local_merge_completions(struct read_ftl *f, u64 limit)
 {
 	struct rftl_engine *e = f->engine;
-	struct event_host *h;
+	struct event_host *h, *slow;
 	struct event_host *deferred = NULL;
 	u64 cur = ~0ULL;
 	u64 start = profile_start(e);
+	u64 pending = 0;
+	bool private_mode = e->o.completion_mode != RFTL_COMPLETION_SHARED_SORT;
+	u32 i;
 
-	spin_lock(&e->completion_lock);
-	h = e->comp_head;
-	e->comp_head = e->comp_tail = NULL;
-	spin_unlock(&e->completion_lock);
-	h = completion_sort(h);
+	slow = NULL;
+	if (private_mode) {
+		/* All owners are idle at the window boundary. In the common
+		 * all-single-fragment case the slow list is empty and no shared
+		 * completion lock is taken at all. */
+		if (READ_ONCE(e->comp_head)) {
+			spin_lock(&e->completion_lock);
+			e->stats.completion_lock_calls++;
+			slow = e->comp_head;
+			e->comp_head = e->comp_tail = NULL;
+			spin_unlock(&e->completion_lock);
+		}
+	} else {
+		spin_lock(&e->completion_lock);
+		e->stats.completion_lock_calls++;
+		slow = e->comp_head;
+		e->comp_head = e->comp_tail = NULL;
+		spin_unlock(&e->completion_lock);
+	}
+	if (e->o.completion_mode == RFTL_COMPLETION_PRIVATE_SORT) {
+		struct event_host *tail = NULL;
+
+		h = NULL;
+		for (i = 0; i < e->channels; i++) {
+			struct event_clock *c = e->clocks + i;
+
+			if (!c->comp_head)
+				continue;
+			if (tail)
+				tail->next = c->comp_head;
+			else
+				h = c->comp_head;
+			tail = c->comp_tail;
+			c->comp_head = c->comp_tail = NULL;
+		}
+		if (slow) {
+			if (tail)
+				tail->next = slow;
+			else
+				h = slow;
+		}
+		h = completion_sort(h, &e->stats);
+	} else if (e->o.completion_mode == RFTL_COMPLETION_PRIVATE_MERGE) {
+		slow = completion_sort(slow, &e->stats);
+		h = local_completion_kmerge(f, slow);
+	} else {
+		h = completion_sort(slow, &e->stats);
+	}
+	profile_done(e, start, &e->stats.profile_merge_ns,
+		     &e->stats.profile_merge_calls);
 	while (h) {
 		struct event_host *next = h->next;
 
@@ -1928,7 +2290,11 @@ static void local_merge_completions(struct read_ftl *f, u64 limit)
 			continue;
 		}
 		if (cur != ~0ULL && h->ready != cur) {
-			publish(f);
+			if (!e->o.pcie_cross_ready_batch ||
+			    pending >= e->o.pcie_batch_size) {
+				publish(f);
+				pending = 0;
+			}
 		}
 		cur = h->ready;
 		h->next = NULL;
@@ -1937,6 +2303,7 @@ static void local_merge_completions(struct read_ftl *f, u64 limit)
 		else
 			e->done = h;
 		e->done_tail = h;
+		pending++;
 		h = next;
 	}
 	if (e->done)
@@ -1947,20 +2314,30 @@ static void local_merge_completions(struct read_ftl *f, u64 limit)
 		while (tail->next)
 			tail = tail->next;
 		spin_lock(&e->completion_lock);
+		e->stats.completion_lock_calls++;
 		tail->next = e->comp_head;
 		e->comp_head = deferred;
 		if (!e->comp_tail)
 			e->comp_tail = tail;
 		spin_unlock(&e->completion_lock);
 	}
-	profile_done(e, start, &e->stats.profile_merge_ns,
-		     &e->stats.profile_merge_calls);
 }
 
 static void local_finish_window(struct read_ftl *f)
 {
 	struct rftl_engine *e = f->engine;
 
+	if (e->o.local_accounting) {
+		u64 pending = 0, active = 0;
+		u32 i;
+
+		for (i = 0; i < e->channels; i++) {
+			pending += e->local_stats[i].pending;
+			active += e->local_stats[i].active;
+		}
+		update_peak_u64(&e->stats.peak_pending_at_boundary, pending);
+		update_peak_u64(&e->stats.peak_active_at_boundary, active);
+	}
 	release_credits(f);
 	e->stats.advance_calls++;
 }
@@ -2016,7 +2393,7 @@ static bool local_any_due(const struct read_ftl *f, u64 now)
 static void local_worker_participate(struct read_ftl *f, u64 now, u32 worker, u32 generation)
 {
 	struct rftl_engine *e = f->engine;
-	u64 limit;
+	u64 limit, start = 0;
 	u32 c;
 
 	spin_lock(&e->local_lock);
@@ -2030,9 +2407,16 @@ static void local_worker_participate(struct read_ftl *f, u64 now, u32 worker, u3
 	}
 	limit = e->window_time;
 	spin_unlock(&e->local_lock);
+	if (unlikely(e->o.profile_events)) {
+		start = ktime_get_ns();
+		e->worker_start_ns[worker] = start;
+		__atomic_add_fetch(&e->stats.poll_participated, 1, __ATOMIC_RELAXED);
+	}
 	for (c = 0; c < e->channels; c++)
 		if (local_channel_owner(e, c) == worker)
 			local_process_channel(f, c, limit);
+	if (unlikely(e->o.profile_events))
+		e->worker_end_ns[worker] = ktime_get_ns();
 	spin_lock(&e->local_lock);
 	if (e->window_generation == generation &&
 	    e->worker_generation[worker] != generation) {
@@ -2053,12 +2437,17 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 	spin_lock(&e->clock_lock);
 	local_admit_locked(f);
 	spin_lock(&e->local_lock);
+	if (READ_ONCE(e->quiescing)) {
+		e->local_coordinating = false;
+		spin_unlock(&e->local_lock);
+		spin_unlock(&e->clock_lock);
+		return;
+	}
 	generation = ++e->window_generation;
-	e->window_generation = generation;
 	e->window_workers = e->o.worker_count;
 	e->window_pending = e->o.worker_count;
 	e->window_time = now;
-	e->window_active = true;
+	smp_store_release(&e->window_active, true);
 	spin_unlock(&e->local_lock);
 	spin_unlock(&e->clock_lock);
 	local_worker_participate(f, now, worker, generation);
@@ -2072,10 +2461,32 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 		spin_unlock(&e->local_lock);
 		if (!pending)
 			break;
+		if (unlikely(e->o.profile_events))
+			e->stats.poll_coordinator_wait++;
 		cond_resched();
 	}
 	profile_done(e, wait_start, &e->stats.profile_wait_ns,
 		     &e->stats.profile_wait_calls);
+	if (unlikely(e->o.profile_events)) {
+		u64 min_start = ~0ULL, max_start = 0, max_span = 0;
+		u32 i;
+
+		for (i = 0; i < e->o.worker_count; i++) {
+			u64 a = e->worker_start_ns[i], b = e->worker_end_ns[i];
+
+			if (a < min_start)
+				min_start = a;
+			if (a > max_start)
+				max_start = a;
+			if (b > a && b - a > max_span)
+				max_span = b - a;
+		}
+		if (max_start > min_start &&
+		    max_start - min_start > e->stats.window_start_skew_max_ns)
+			e->stats.window_start_skew_max_ns = max_start - min_start;
+		if (max_span > e->stats.window_owner_span_max_ns)
+			e->stats.window_owner_span_max_ns = max_span;
+	}
 	/* The coordinator waits without holding clock_lock. Admission, merge,
 	 * publication, credit return and clearing window_active are serialized
 	 * against snapshot/reset by clock_lock. */
@@ -2102,7 +2513,7 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 			e->stats.max_advance_ns = elapsed;
 	}
 	spin_lock(&e->local_lock);
-	e->window_active = false;
+	smp_store_release(&e->window_active, false);
 	e->local_coordinating = false;
 	spin_unlock(&e->local_lock);
 	spin_unlock(&e->clock_lock);
@@ -2132,6 +2543,10 @@ void rftl_poll(struct read_ftl *f, u64 now)
 			help_channel(f);
 		return;
 	}
+	if (e->o.channel_local && READ_ONCE(e->quiescing)) {
+		spin_unlock(&e->clock_lock);
+		return;
+	}
 	if (e->o.channel_local)
 		local_advance_solo_locked(f, now);
 	else
@@ -2150,6 +2565,8 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 	if (worker >= e->o.worker_count || !workers)
 		return;
 	if (e->o.worker_count == 1) {
+		if (READ_ONCE(e->quiescing))
+			return;
 		if (!spin_trylock(&e->clock_lock))
 			return;
 		if (!READ_ONCE(e->incoming) && !local_any_due(f, now)) {
@@ -2161,12 +2578,23 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		return;
 	}
 	__atomic_add_fetch(&e->stats.local_worker_polls, 1, __ATOMIC_RELAXED);
+	if (e->o.generation_fast_poll && smp_load_acquire(&e->window_active)) {
+		u32 gen = smp_load_acquire(&e->window_generation);
+
+		if (e->worker_generation[worker] == gen) {
+			if (unlikely(e->o.profile_events))
+				__atomic_add_fetch(&e->stats.poll_duplicate, 1,
+						   __ATOMIC_RELAXED);
+			return;
+		}
+	}
 	{
 		u32 generation;
-		bool active, claim = false;
+		bool active, done, opening, claim = false;
 
 		spin_lock(&e->local_lock);
-		if (!e->window_active && !e->local_coordinating && !claim) {
+		if (!e->window_active && !e->local_coordinating &&
+		    !READ_ONCE(e->quiescing)) {
 			if (READ_ONCE(e->incoming) || local_any_due(f, now)) {
 				e->local_coordinating = true;
 				claim = true;
@@ -2174,16 +2602,32 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		}
 		generation = e->window_generation;
 		active = e->window_active;
+		done = active && e->worker_generation[worker] == generation;
+		opening = e->local_coordinating;
 		spin_unlock(&e->local_lock);
 		if (claim) {
+			if (unlikely(e->o.profile_events))
+				__atomic_add_fetch(&e->stats.poll_claim, 1,
+						   __ATOMIC_RELAXED);
 			local_coordinator_window(f, now, worker);
 			return;
 		}
 		/* Another worker owns the window. Publish the generation it closed
 		 * so this static owner can process its channels and release the
 		 * barrier without holding a spinlock while waiting. */
-		if (active)
+		if (active && !done)
 			local_worker_participate(f, now, worker, generation);
+		else if (unlikely(e->o.profile_events)) {
+			if (active)
+				__atomic_add_fetch(&e->stats.poll_duplicate, 1,
+						   __ATOMIC_RELAXED);
+			else if (opening)
+				__atomic_add_fetch(&e->stats.poll_opening, 1,
+						   __ATOMIC_RELAXED);
+			else
+				__atomic_add_fetch(&e->stats.poll_idle, 1,
+						   __ATOMIC_RELAXED);
+		}
 		return;
 	}
 }

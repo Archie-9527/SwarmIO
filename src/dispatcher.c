@@ -43,6 +43,7 @@ void swarmio_io_fault(struct nvme_vdev *vdev, int error)
 void swarmio_resume_io(struct nvme_vdev *vdev)
 {
 	smp_store_release(&vdev->stop_flag, 0);
+	rftl_event_quiesce(vdev->ns[0].ftl, false);
 	wake_up_all(&vdev->wait_queue);
 }
 
@@ -62,6 +63,18 @@ int swarmio_pause_io(struct nvme_vdev *vdev)
 	if (!timeout)
 		goto timed_out;
 
+	/* Let an already open simulation window finish, but do not open a
+	 * new one while the service threads are being paused. */
+	rftl_event_quiesce(vdev->ns[0].ftl, true);
+	{
+		unsigned long deadline = jiffies + timeout;
+
+		while (!rftl_event_local_quiesced(vdev->ns[0].ftl)) {
+			if (time_after_eq(jiffies, deadline))
+				goto timed_out;
+			cond_resched();
+		}
+	}
 	WRITE_ONCE(vdev->stop_flag, 1);
 	if (wait_event_timeout(vdev->wait_queue,
 			       atomic_read_acquire(&vdev->num_waiting) == expected,

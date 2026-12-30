@@ -167,7 +167,10 @@ def counters(before, after, n, size, extra):
         totals.update({k: int(v) for k, v in fields(detail).items()
                        if k != "max_model_latency_ns"})
         for line in snap.splitlines():
-            if line.startswith(("submitted=", "data_hits=", "issue_checks=")):
+            if line.startswith(("submitted=", "data_hits=", "issue_checks=",
+                                "timestamps=", "profile_admit_ns=",
+                                "profile_admit_calls=",
+                                "completion_lock_calls=")):
                 totals.update({k: int(v) for k, v in fields(line).items()})
         return totals
 
@@ -181,6 +184,9 @@ def counters(before, after, n, size, extra):
         s, mode = {k: v - a[k] for k, v in b.items()}, "delta"
     else:
         raise ValueError("host_reads 与主读和补充读不匹配，请检查并发访问或复位。")
+    peaks = next((x for x in after.splitlines()
+                  if x.startswith("peak_pending_at_boundary=")), "")
+    s.update({k: int(v) for k, v in fields(peaks).items()})
     requested = s.get("requested_bytes", s["channel_bytes"])
     # A warm data cache may bypass the medium completely. Whole-page fills
     # can output more than one aligned unit per host sector.

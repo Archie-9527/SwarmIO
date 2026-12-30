@@ -1,6 +1,6 @@
 # 只读 FTL 阶段二与阶段四
 
-优化分支 `v2-readftl-stage2-opt` 基于 `v2-readftl-stage2-stage4` 的 `ff84ab5`。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。下一阶段 Opt2 的统计、快速路径、批量 LOOKUP、独立 Channel 时钟和静态 Worker 分区见 [Opt2 设计与参数](read-ftl-stage2-opt2.zh-CN.md)；原有 Global 引擎仍是默认路径。
+优化分支 `v2-readftl-stage2-opt` 基于 `v2-readftl-stage2-stage4` 的 `ff84ab5`。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。下一阶段 Opt2 的统计、快速路径、批量 LOOKUP、独立 Channel 时钟和静态 Worker 分区见 [Opt2 设计与参数](read-ftl-stage2-opt2.zh-CN.md)；原有 Global 引擎仍是默认路径。Opt3 的完成流、有序归并、共享原子消减和接纳路径优化见 [Opt3 设计与参数](read-ftl-stage2-opt3.zh-CN.md)。
 
 ## 快速使用
 

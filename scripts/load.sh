@@ -108,6 +108,8 @@ parse_config() {
                 event_engine|event_channel_assignment|event_workers|\
                 enable_single_page_fastpath|enable_event_batch|event_batch_size|\
                 enable_pcie_batch|event_pcie_batch_size|event_profile|\
+                completion_mode|bulk_reclaim|lookup_ordered_append|\
+                local_accounting|generation_fast_poll|pcie_cross_ready_batch|\
                 enable_dram_cache|dram_cache_capacity_mb|dram_cache_line_bytes|\
                 dram_cache_ways|dram_cache_policy|dram_cache_fill_policy|\
                 dram_cache_hit_ns|enable_dram_fill_merge|enable_l2p_cache|\

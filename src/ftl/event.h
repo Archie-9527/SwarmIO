@@ -6,12 +6,21 @@
 
 enum rftl_replace { RFTL_LRU, RFTL_FIFO, RFTL_RANDOM_WAY };
 enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
+enum rftl_completion_mode {
+	RFTL_COMPLETION_SHARED_SORT,
+	RFTL_COMPLETION_PRIVATE_SORT,
+	RFTL_COMPLETION_PRIVATE_MERGE
+};
 
 struct rftl_options {
 	bool event_driven, ready_first, enable_channel_backfill;
 	bool parallel_channels, pool_backpressure, measure_runtime;
 	/* Opt2: independently selectable optimization paths. */
 	bool channel_local, single_page_fastpath, event_batch, pcie_batch, profile_events;
+	/* Opt3 audit follow-ups. */
+	bool bulk_reclaim, lookup_ordered_append, local_accounting;
+	bool generation_fast_poll, pcie_cross_ready_batch;
+	enum rftl_completion_mode completion_mode;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
 	bool enable_dram_cache, enable_dram_fill_merge, enable_l2p_cache;
@@ -73,6 +82,18 @@ struct rftl_event_stats {
 	u64 profile_transition_calls, profile_arbitrate_calls, profile_commit_calls;
 	u64 profile_publish_calls, profile_release_calls, profile_wait_calls;
 	u64 profile_merge_calls;
+	/* Opt3: distinguish cumulative, peak, physical-lock and comparison
+	 * counters. Keep this block after metadata_bytes for replay ABI. */
+	u64 peak_pending_at_boundary, peak_active_at_boundary;
+	u64 completion_lock_calls, completion_records_shared;
+	u64 completion_records_private, completion_records_slow;
+	u64 completion_sort_comparisons, completion_merge_comparisons;
+	u64 lookup_sort_comparisons, lookup_ordered_appends, lookup_fallback_sorts;
+	u64 ppa_lookups, reclaim_jobs, bulk_reclaims;
+	u64 pcie_lock_calls, window_start_skew_max_ns, window_owner_span_max_ns;
+	u64 poll_idle, poll_opening, poll_duplicate, poll_participated;
+	u64 poll_claim, poll_coordinator_wait;
+	u64 heap_overflow;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -89,6 +110,11 @@ void rftl_poll(struct read_ftl *ftl, u64 now);
 /* Channel-local mode uses the global worker index, not worker->id (which is
  * local to a service unit), to select statically owned channels. */
 void rftl_poll_worker(struct read_ftl *ftl, u64 now, u32 worker, u32 workers);
+/* Control-plane pause/fault cooperation: stop opening new windows, let an
+ * already open generation finish, and allow paused Workers to participate. */
+void rftl_event_quiesce(struct read_ftl *ftl, bool on);
+bool rftl_event_is_local(const struct read_ftl *ftl);
+bool rftl_event_local_quiesced(const struct read_ftl *ftl);
 void rftl_barrier_locked(struct read_ftl *ftl);
 bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 			u64 *target);

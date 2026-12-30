@@ -29,6 +29,18 @@ VARIANTS = {
     "local_pcie_batch": (["-DOPT2_LOCAL", "-DOPT2_PCIE_BATCH"], "local"),
     "local_all": (["-DOPT2_LOCAL", "-DOPT2_FASTPATH", "-DOPT2_BATCH",
                    "-DOPT2_PCIE_BATCH"], "local"),
+    "private_sort": (["-DOPT2_LOCAL", "-DOPT3_COMPLETION_PRIVATE_SORT"], "local"),
+    "private_merge": (["-DOPT2_LOCAL", "-DOPT3_COMPLETION_PRIVATE_MERGE"], "local"),
+    "bulk_reclaim": (["-DOPT2_LOCAL", "-DOPT3_BULK_RECLAIM"], "local"),
+    "lookup_ordered": (["-DOPT2_LOCAL", "-DOPT3_LOOKUP_ORDERED"], "local"),
+    "local_accounting": (["-DOPT2_LOCAL", "-DOPT3_LOCAL_ACCOUNTING"], "local"),
+    "fast_poll": (["-DOPT2_LOCAL", "-DOPT3_FAST_POLL"], "local"),
+    "pcie_cross": (["-DOPT2_LOCAL", "-DOPT3_PCIE_CROSS"], "local"),
+    "local_opt3_all": (["-DOPT2_LOCAL", "-DOPT2_FASTPATH", "-DOPT2_BATCH",
+                        "-DOPT2_PCIE_BATCH", "-DOPT3_COMPLETION_PRIVATE_MERGE",
+                        "-DOPT3_BULK_RECLAIM", "-DOPT3_LOOKUP_ORDERED",
+                        "-DOPT3_LOCAL_ACCOUNTING", "-DOPT3_FAST_POLL",
+                        "-DOPT3_PCIE_CROSS"], "local"),
 }
 
 
@@ -88,8 +100,12 @@ def main():
                 stdout = subprocess.check_output([binaries[name], out], text=True,
                                                  timeout=180)
                 outputs[name] = out
-                if not filecmp.cmp(outputs[control], out, shallow=False):
-                    raise SystemExit(f"FAIL: {name} differs from {control} on run {i + 1}")
+                reference = "control_local" if control == "local" else control
+                if reference == name:
+                    raise SystemExit(f"FAIL: {name} compares against itself")
+                if not filecmp.cmp(outputs[reference], out, shallow=False):
+                    raise SystemExit(
+                        f"FAIL: {name} differs from {reference} on run {i + 1}")
                 if name == "new" and not filecmp.cmp(outputs["old"], out, shallow=False):
                     raise SystemExit(f"FAIL: new default differs from ff84ab5 on run {i + 1}")
                 for line in stdout.splitlines():
@@ -102,6 +118,14 @@ def main():
                     if len(row) >= 7:
                         runs[name].setdefault(("_hits",) + key, []).append(
                             (float(row[4]), float(row[5]), float(row[6])))
+        # Negative test for the comparator: a single altered target byte
+        # must make the candidate differ from its fixed control.
+        tampered = d / "tampered.dat"
+        data = bytearray((d / f"local_all.0.dat").read_bytes())
+        data[0] ^= 1
+        tampered.write_bytes(data)
+        if filecmp.cmp(d / "control_local.0.dat", tampered, shallow=False):
+            raise SystemExit("FAIL: negative target-tamper test did not fail")
     print("PASS: Opt2 controls and all explicit paths match request-for-request")
     print("variant,policy,window,MIOPS_median,fastpath_io,lookup_batch_io,max_lookup_depth")
     for name in VARIANTS:

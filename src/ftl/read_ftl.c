@@ -74,6 +74,7 @@ EVENT_STRING(l2p_miss_model, "fixed");
 EVENT_STRING(ftl_metadata_backend, "system_ram");
 EVENT_STRING(event_engine, "global");
 EVENT_STRING(event_channel_assignment, "static");
+EVENT_STRING(completion_mode, "shared_sort");
 EVENT_PARAM(enable_channel_backfill, bool);
 EVENT_PARAM(enable_pending_merge, bool);
 EVENT_PARAM(enable_output_coalescing, bool);
@@ -91,6 +92,11 @@ module_param_named(enable_pcie_batch, options.pcie_batch, bool, 0444);
 module_param_named(event_pcie_batch_size, options.pcie_batch_size, uint, 0444);
 module_param_named(event_profile, options.profile_events, bool, 0444);
 module_param_named(event_workers, options.worker_count, uint, 0444);
+module_param_named(bulk_reclaim, options.bulk_reclaim, bool, 0444);
+module_param_named(lookup_ordered_append, options.lookup_ordered_append, bool, 0444);
+module_param_named(local_accounting, options.local_accounting, bool, 0444);
+module_param_named(generation_fast_poll, options.generation_fast_poll, bool, 0444);
+module_param_named(pcie_cross_ready_batch, options.pcie_cross_ready_batch, bool, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -143,6 +149,14 @@ static int parse_event_options(void)
 		options.fill = RFTL_LOGICAL;
 	else if (!strcmp(dram_cache_fill_policy, "physical_page"))
 		options.fill = RFTL_PHYSICAL;
+	else
+		return -EINVAL;
+	if (!strcmp(completion_mode, "shared_sort"))
+		options.completion_mode = RFTL_COMPLETION_SHARED_SORT;
+	else if (!strcmp(completion_mode, "private_sort"))
+		options.completion_mode = RFTL_COMPLETION_PRIVATE_SORT;
+	else if (!strcmp(completion_mode, "private_merge"))
+		options.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
 	else
 		return -EINVAL;
 	return 0;
@@ -421,6 +435,11 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   o->channel_local ? "channel_local" : "global", o->worker_count,
 		   o->single_page_fastpath, o->event_batch, o->event_batch_size,
 		   o->pcie_batch, o->pcie_batch_size, o->profile_events);
+	seq_printf(out, "completion_mode=%s bulk_reclaim=%u lookup_ordered_append=%u "
+		   "local_accounting=%u generation_fast_poll=%u pcie_cross_ready_batch=%u\n",
+		   completion_mode, o->bulk_reclaim, o->lookup_ordered_append,
+		   o->local_accounting, o->generation_fast_poll,
+		   o->pcie_cross_ready_batch);
 	if (o->channel_local) {
 		u32 ch;
 
@@ -487,6 +506,27 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.profile_transition_calls, s.profile_arbitrate_calls,
 		   s.profile_commit_calls, s.profile_publish_calls, s.profile_release_calls,
 		   s.profile_wait_calls, s.profile_merge_calls);
+	seq_printf(out, "peak_pending_at_boundary=%llu peak_active_at_boundary=%llu\n",
+		   s.peak_pending_at_boundary, s.peak_active_at_boundary);
+	seq_printf(out, "completion_lock_calls=%llu completion_records_shared=%llu "
+		   "completion_records_private=%llu completion_records_slow=%llu "
+		   "completion_sort_comparisons=%llu completion_merge_comparisons=%llu "
+		   "lookup_sort_comparisons=%llu lookup_ordered_appends=%llu "
+		   "lookup_fallback_sorts=%llu ppa_lookups=%llu reclaim_jobs=%llu "
+		   "bulk_reclaims=%llu pcie_lock_calls=%llu "
+		   "window_start_skew_max_ns=%llu window_owner_span_max_ns=%llu "
+		   "poll_idle=%llu poll_opening=%llu poll_duplicate=%llu "
+		   "poll_participated=%llu poll_claim=%llu coordinator_wait_spins=%llu "
+		   "heap_overflow=%llu\n",
+		   s.completion_lock_calls, s.completion_records_shared,
+		   s.completion_records_private, s.completion_records_slow,
+		   s.completion_sort_comparisons, s.completion_merge_comparisons,
+		   s.lookup_sort_comparisons, s.lookup_ordered_appends,
+		   s.lookup_fallback_sorts, s.ppa_lookups, s.reclaim_jobs,
+		   s.bulk_reclaims, s.pcie_lock_calls, s.window_start_skew_max_ns,
+		   s.window_owner_span_max_ns, s.poll_idle, s.poll_opening,
+		   s.poll_duplicate, s.poll_participated, s.poll_claim,
+		   s.poll_coordinator_wait, s.heap_overflow);
 	seq_printf(out, "data_hits=%llu data_misses=%llu data_evictions=%llu fill_merges=%llu "
 		   "fill_bytes=%llu map_hits=%llu map_misses=%llu map_evictions=%llu map_penalty_ns=%llu "
 		   "dram_read_bytes=%llu dram_write_bytes=%llu dram_wait_ns=%llu dram_busy_ns=%llu\n",

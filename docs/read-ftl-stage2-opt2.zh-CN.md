@@ -2,6 +2,8 @@
 
 Opt2 分支 `v2-readftl-stage2-opt2` 基于 `e878e23`。它保留原有 Global 事件引擎和全部 Stage1/Stage2/Stage4 功能，新增可独立关闭的统计、快速路径、批量 LOOKUP、Channel 独立状态、静态 Worker 分区、保守时间窗口和有序 PCIe 批量发布。暂不实现 Stage3。
 
+后续在 `1df5e3c` 上继续的完成流、有序归并、原子消减和接纳路径优化见 [Opt3 设计与参数](read-ftl-stage2-opt3.zh-CN.md)。Opt2 的 `shared_sort` 仍是 Opt3 的对照路径。
+
 ## 语义边界
 
 - `ftl_timing_engine=legacy` 继续使用 Stage1 的整批模型。

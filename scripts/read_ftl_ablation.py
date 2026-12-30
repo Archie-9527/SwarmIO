@@ -17,7 +17,10 @@ def variants():
                 event_channel_assignment="static", event_workers="0",
                 enable_single_page_fastpath="0", enable_event_batch="0",
                 event_batch_size="128", enable_pcie_batch="0",
-                event_pcie_batch_size="32", event_profile="0")
+                event_pcie_batch_size="32", event_profile="0",
+                completion_mode="shared_sort", bulk_reclaim="0",
+                lookup_ordered_append="0", local_accounting="0",
+                generation_fast_poll="0", pcie_cross_ready_batch="0")
     ready = dict(channel_schedule_policy="ready_first")
     backfill = dict(ready, enable_channel_backfill="1")
     slots = dict(page_buffer_slots="2")
@@ -36,6 +39,14 @@ def variants():
     pcie_batch = dict(enable_pcie_batch="1")
     local1 = dict(event_engine="channel_local", event_workers="1")
     local4 = dict(event_engine="channel_local", event_workers="4")
+    local4_all = {**local4, **fastpath, **batch, **pcie_batch, **stage2}
+    private_sort = dict(completion_mode="private_sort")
+    private_merge = dict(completion_mode="private_merge")
+    bulk_reclaim = dict(bulk_reclaim="1")
+    lookup_ordered = dict(lookup_ordered_append="1")
+    local_accounting = dict(local_accounting="1")
+    fast_poll = dict(generation_fast_poll="1")
+    pcie_cross = dict(pcie_cross_ready_batch="1")
     groups = {
         "legacy": dict(ftl_timing_engine="legacy"), "event": {},
         "ready": ready, "backfill": backfill, "slots": slots, "pipeline": pipeline,
@@ -50,8 +61,17 @@ def variants():
         "local4_fastpath": {**local4, **fastpath},
         "local4_batch": {**local4, **batch},
         "local4_pcie_batch": {**local4, **pcie_batch},
-        "local4_all": {**local4, **fastpath, **batch, **pcie_batch,
-                        **stage2},
+        "local4_all": local4_all,
+        "local4_opt3_private_sort": {**local4_all, **private_sort},
+        "local4_opt3_private_merge": {**local4_all, **private_merge},
+        "local4_opt3_bulk_reclaim": {**local4_all, **bulk_reclaim},
+        "local4_opt3_lookup_ordered": {**local4_all, **lookup_ordered},
+        "local4_opt3_local_accounting": {**local4_all, **local_accounting},
+        "local4_opt3_fast_poll": {**local4_all, **fast_poll},
+        "local4_opt3_pcie_cross": {**local4_all, **pcie_cross},
+        "local4_opt3_all": {**local4_all, **private_merge, **bulk_reclaim,
+                            **lookup_ordered, **local_accounting, **fast_poll,
+                            **pcie_cross},
     }
     for name, changes in groups.items():
         yield name, {**base, **changes}

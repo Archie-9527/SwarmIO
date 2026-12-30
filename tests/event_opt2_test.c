@@ -21,7 +21,7 @@ struct run_result {
 	struct rftl_stats cs[MAX_CHANNELS];
 };
 
-static struct run_result res[6];
+static struct run_result res[12];
 
 static struct rftl_geometry geometry(u32 channels)
 {
@@ -63,6 +63,19 @@ static struct rftl_options staged_options(void)
 	o.enable_nand_pipeline = true;
 	o.page_buffer_slots = 2;
 	o.nand_command_ns = 50;
+	return o;
+}
+
+static struct rftl_options local_staged_options(void)
+{
+	struct rftl_options o = staged_options();
+
+	o.channel_local = true;
+	o.worker_count = 1;
+	o.event_batch = true;
+	o.single_page_fastpath = true;
+	o.pcie_batch = true;
+	o.pcie_batch_size = 2;
 	return o;
 }
 
@@ -350,6 +363,7 @@ struct mt_ctx {
 	u32 workers;
 	atomic_int stop;
 	atomic_ullong *clock;
+	atomic_ullong *shared_now;
 	u64 now;
 };
 
@@ -358,9 +372,12 @@ static void *poll_worker(void *arg)
 	struct mt_ctx *c = arg;
 
 	while (!atomic_load_explicit(&c->stop, memory_order_relaxed)) {
-		u64 now = c->clock ?
-				  atomic_fetch_add_explicit(c->clock, 1000000, memory_order_relaxed) :
-				  c->now;
+		u64 now = c->shared_now ?
+				  atomic_load_explicit(c->shared_now, memory_order_acquire) :
+				  (c->clock ?
+					   atomic_fetch_add_explicit(c->clock, 1000000,
+								     memory_order_relaxed) :
+					   c->now);
 
 		rftl_poll_worker(c->f, now, c->id, c->workers);
 		sched_yield();
@@ -401,6 +418,12 @@ static void test_local_multi_exact(void)
 	local_o.single_page_fastpath = true;
 	local_o.pcie_batch = true;
 	local_o.pcie_batch_size = 2;
+	local_o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	local_o.bulk_reclaim = true;
+	local_o.lookup_ordered_append = true;
+	local_o.local_accounting = true;
+	local_o.generation_fast_poll = true;
+	local_o.pcie_cross_ready_batch = true;
 	ctrl_o.event_pool_entries = 8192;
 
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
@@ -480,6 +503,235 @@ static void test_local_free_competition(void)
 	rftl_destroy(&f);
 }
 
+static void test_completion_modes(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+
+	run_trace(&f, &g, o, 81, 0, &res[5]);
+	rftl_destroy(&f);
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_SORT;
+	run_trace(&f, &g, o, 81, 0, &res[6]);
+	rftl_destroy(&f);
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	run_trace(&f, &g, o, 81, 0, &res[7]);
+	rftl_destroy(&f);
+	compare_core(&res[5], &res[6], g.num_channels, 0, TRACE_N);
+	compare_core(&res[5], &res[7], g.num_channels, 0, TRACE_N);
+	assert(res[6].s.completion_records_private > 0);
+	assert(res[7].s.completion_records_private > 0);
+	assert(res[6].s.completion_lock_calls < res[5].s.completion_lock_calls);
+	assert(res[7].s.completion_lock_calls < res[5].s.completion_lock_calls);
+
+	/* All 512 B requests are single-fragment: private modes must not touch
+	 * the shared completion lock at all. */
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.event_batch = true;
+	o.single_page_fastpath = true;
+	run_trace(&f, &g, o, 82, 1, &res[6]);
+	rftl_destroy(&f);
+	assert(res[6].s.completion_lock_calls == 0);
+	assert(res[6].s.completion_records_private == TRACE_N);
+	assert(!res[6].s.completion_records_slow);
+	assert(!res[6].s.completion_records_shared);
+}
+
+static void test_opt3_switches(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	u64 base_locks;
+
+	o.pcie_batch_size = 64;
+	run_trace(&f, &g, o, 83, 0, &res[8]);
+	rftl_destroy(&f);
+	base_locks = res[8].s.pcie_lock_calls;
+	assert(base_locks > 0);
+
+	o.bulk_reclaim = true;
+	run_trace(&f, &g, o, 83, 0, &res[9]);
+	rftl_destroy(&f);
+	compare_core(&res[8], &res[9], g.num_channels, 0, TRACE_N);
+	assert(res[9].s.bulk_reclaims > 0 && res[9].s.reclaim_jobs > 0);
+	o.bulk_reclaim = false;
+
+	o.lookup_ordered_append = true;
+	run_trace(&f, &g, o, 83, 0, &res[9]);
+	rftl_destroy(&f);
+	compare_core(&res[8], &res[9], g.num_channels, 0, TRACE_N);
+	assert(res[9].s.lookup_ordered_appends > 0);
+	o.lookup_ordered_append = false;
+
+	o.local_accounting = true;
+	run_trace(&f, &g, o, 83, 0, &res[9]);
+	rftl_destroy(&f);
+	compare_core(&res[8], &res[9], g.num_channels, 0, TRACE_N);
+	assert(res[9].s.peak_pending_at_boundary > 0);
+	o.local_accounting = false;
+
+	o.pcie_cross_ready_batch = true;
+	run_trace(&f, &g, o, 83, 0, &res[9]);
+	rftl_destroy(&f);
+	compare_core(&res[8], &res[9], g.num_channels, 0, TRACE_N);
+	assert(res[9].s.pcie_lock_calls < base_locks);
+	o.pcie_cross_ready_batch = false;
+}
+
+static void run_reverse_arrivals(struct read_ftl *f, const struct rftl_geometry *g,
+				 struct rftl_options o, struct run_result *r)
+{
+	u32 i;
+
+	assert(!rftl_init(f, g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(f, &o, 0, 0));
+	for (i = 0; i < TRACE_N; i++) {
+		u64 arrival = (u64)(TRACE_N - i) * 1000;
+
+		assert(rftl_submit(f, 0, i, 512, arrival, &r->targets[i]));
+	}
+	rftl_advance(f, 100000000ULL);
+	copy_result(f, r);
+	assert_drained(f, r, TRACE_N);
+}
+
+static void test_lookup_unordered_fallback(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+
+	run_reverse_arrivals(&f, &g, o, &res[10]);
+	rftl_destroy(&f);
+	o.lookup_ordered_append = true;
+	run_reverse_arrivals(&f, &g, o, &res[11]);
+	rftl_destroy(&f);
+	compare_core(&res[10], &res[11], g.num_channels, 0, TRACE_N);
+	assert(res[11].s.lookup_fallback_sorts > 0);
+	assert(!res[10].s.lookup_ordered_appends);
+}
+
+static void test_heap_capacity(void)
+{
+	struct rftl_geometry g = geometry(1);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 target[256];
+	u32 i;
+
+	o.event_pool_entries = 256;
+	o.channel_local = true;
+	o.worker_count = 1;
+	o.nand_command_ns = 100;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 256; i++)
+		assert(rftl_submit(&f, 0, i, 512, (u64)i * 10000, &target[i]));
+	rftl_advance(&f, 100000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 256 && s.completed == 256);
+	assert(!s.pending && !s.active && !s.heap_overflow);
+	rftl_destroy(&f);
+}
+
+static void test_quiesce_block(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 target[8];
+	u32 i;
+
+	o.worker_count = 1;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 8; i++)
+		assert(rftl_submit(&f, 0, i, 512, 0, &target[i]));
+	assert(rftl_event_is_local(&f));
+	rftl_event_quiesce(&f, true);
+	rftl_poll_worker(&f, 100000000ULL, 0, 1);
+	rftl_event_snapshot(&f, &s);
+	assert(!s.completed && !f.host_reads);
+	rftl_event_quiesce(&f, false);
+	rftl_poll_worker(&f, 100000000ULL, 0, 1);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 8 && s.completed == 8);
+	assert(!s.pending && !s.active);
+	rftl_destroy(&f);
+}
+
+static void test_local_multi_windows(void)
+{
+	enum { ROUNDS = 8, BATCH = 128 };
+	struct rftl_geometry g = geometry(5);
+	struct rftl_options local_o = staged_options();
+	struct rftl_options ctrl_o = staged_options();
+	struct read_ftl f, ctrl;
+	struct mt_ctx ctx[4];
+	pthread_t th[4];
+	atomic_ullong shared_now = 0;
+	u32 i, r, j, n = 0, rng = 91;
+
+	local_o.event_pool_entries = 8192;
+	local_o.channel_local = true;
+	local_o.worker_count = 4;
+	local_o.event_batch = true;
+	local_o.single_page_fastpath = true;
+	local_o.pcie_batch = true;
+	local_o.pcie_batch_size = 4;
+	local_o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	local_o.bulk_reclaim = true;
+	local_o.lookup_ordered_append = true;
+	local_o.local_accounting = true;
+	local_o.generation_fast_poll = true;
+	local_o.pcie_cross_ready_batch = true;
+	ctrl_o.event_pool_entries = 8192;
+
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &local_o, 0, 0));
+	assert(!rftl_init(&ctrl, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&ctrl, &ctrl_o, 0, 0));
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .shared_now = &shared_now };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	for (r = 0; r < ROUNDS; r++) {
+		u64 dprev = (u64)r * 10000000ULL;
+		u64 dnew = (u64)(r + 1) * 10000000ULL;
+
+		for (j = 0; j < BATCH; j++) {
+			u64 lba = draw(&rng) % 4096;
+			u32 bytes = 512 << (draw(&rng) % 4);
+			u64 arrival = dprev + 10000 + (u64)(j / 8) * 100;
+
+			assert(rftl_submit(&f, j / 8 % 4, lba, bytes, arrival,
+					   &res[1].targets[n]));
+			assert(rftl_submit(&ctrl, j / 8 % 4, lba, bytes, arrival,
+					   &res[0].targets[n]));
+			n++;
+		}
+		atomic_store_explicit(&shared_now, dnew, memory_order_release);
+		rftl_advance(&ctrl, dnew);
+		wait_completed(&f, n);
+	}
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	copy_result(&f, &res[1]);
+	copy_result(&ctrl, &res[0]);
+	assert_drained(&f, &res[1], n);
+	assert_drained(&ctrl, &res[0], n);
+	compare_core(&res[0], &res[1], g.num_channels, 0, n);
+	rftl_destroy(&f);
+	rftl_destroy(&ctrl);
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -490,6 +742,12 @@ int main(void)
 	test_channel_local();
 	test_local_multi_exact();
 	test_local_free_competition();
+	test_completion_modes();
+	test_opt3_switches();
+	test_lookup_unordered_fallback();
+	test_heap_capacity();
+	test_quiesce_block();
+	test_local_multi_windows();
 	puts("event opt2: checks passed");
 	return 0;
 }

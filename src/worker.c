@@ -493,6 +493,15 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	unsigned short local_queue_tail = smp_load_acquire(&local_queue->tail);
 	unsigned short new_local_queue_head;
 
+	/* Paused or faulting service threads must still retire an already open
+	 * channel-local window so the coordinator can finish its barrier. */
+	if (unlikely(READ_ONCE(vdev->stop_flag) || atomic_read(&vdev->io_error)) &&
+	    vdev->ns[0].ftl && rftl_event_is_local(vdev->ns[0].ftl))
+		rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
+				 worker->disp_id * vdev->config.num_workers_per_service_unit +
+					 worker->id,
+				 vdev->config.num_workers);
+
 	/* empty */
 	if (local_queue->head == local_queue_tail) {
 		/* A channel-local owner may have NAND work from another Worker's
@@ -768,6 +777,16 @@ static int swarmio_worker_thread_fn(void *data)
 #ifndef CONFIG_SWARMIO_COMMIT
 			swarmio_proc_irqs(worker);
 #endif
+		} else if (READ_ONCE(vdev->is_threads_initialized) &&
+			   atomic_read(&vdev->io_error) && vdev->ns[0].ftl &&
+			   rftl_event_is_local(vdev->ns[0].ftl)) {
+			/* A faulting Worker may have skipped proc_io; keep it in
+			 * the current window barrier until the coordinator quiesces. */
+			rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
+					 worker->disp_id *
+							 vdev->config.num_workers_per_service_unit +
+						 worker->id,
+					 vdev->config.num_workers);
 		}
 		if (CONFIG_SWARMIO_IDLE_TIMEOUT != 0 &&
 		    time_after(jiffies,
