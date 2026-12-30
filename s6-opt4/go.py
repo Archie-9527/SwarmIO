@@ -434,7 +434,12 @@ def main():
     if args.action=='load':
         return load(args)
     if args.action in ('bench', 'smoke'):
+        require(Path('/sys/module/swarmio').exists(),
+                'swarmio 尚未加载。请先用 s6-opt4/go.py load <profile> 和拓扑参数加载模块')
         return bench(args)
+    if args.action == 'bind':
+        require(Path('/sys/module/swarmio').exists(),
+                'swarmio 尚未加载。plan 只做 dry-run；请先执行 load，再执行 bind')
     return old.test(args)
 
 
