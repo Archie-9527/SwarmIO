@@ -57,7 +57,10 @@ struct swarmio_dispatcher { struct swarmio_worker *workers[1]; int id; };
 struct read_ftl { int dummy; };
 static struct { struct { struct read_ftl *ftl; } ns[1]; struct nvme_submission_queue *sqes[2]; } dev, *vdev=&dev;
 static u32 rftl_direct_batch_size(struct read_ftl *ftl) { return 32; }
-static int limit, attempted;
+static int limit, attempted, full;
+static bool rftl_direct_defer_read(struct read_ftl *f, u32 d, u64 slba) {
+    return full;
+}
 static u32 rftl_submit_direct_batch(struct read_ftl *f, u32 d, struct rftl_direct_read *r, u32 count) {
     attempted=count;
     u32 i=0;
@@ -83,6 +86,11 @@ int main(void) {
         sq.nsecs_targets[i]=1000+i;
     }
     bool blocked=false;
+    full=1;
+    assert(!dispatch_direct_reads(1,3,5,&d,&blocked) && blocked);
+    assert(!attempted && q->tail==4 && sq.sq_head==3 && !q->works[4].nsecs_target);
+    full=0;
+    blocked=false;
     limit=2;
     assert(dispatch_direct_reads(1,3,5,&d,&blocked)==2 && blocked && attempted==3);
     assert(q->tail==1 && sq.sq_head==5 && q->works[0].cqe.command_id==127);

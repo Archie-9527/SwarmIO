@@ -106,6 +106,7 @@ EVENT_PARAM(direct_batch_size, uint);
 EVENT_PARAM(coordinator_batch_limit, uint);
 EVENT_PARAM(coordinator_max_wait_ns, uint);
 EVENT_PARAM(event_active_poll, bool);
+EVENT_PARAM(direct_retry_filter, bool);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -518,6 +519,15 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   completion_mode, o->bulk_reclaim, o->lookup_ordered_append,
 		   o->local_accounting, o->generation_fast_poll,
 		   o->pcie_cross_ready_batch);
+	seq_printf(out, "window_open_ns=%llu window_owners_ns=%llu "
+		   "window_merge_publish_ns=%llu window_close_ns=%llu\n",
+		   s.window_open_ns, s.window_owners_ns,
+		   s.window_merge_publish_ns, s.window_close_ns);
+	seq_printf(out, "direct_retry_filter=%u direct_retry_skips=%llu "
+		   "direct_batch_attempts=%llu direct_empty_batches=%llu "
+		   "direct_batch_prepared=%llu direct_batch_accepted=%llu\n",
+		   o->direct_retry_filter, s.direct_retry_skips, s.direct_batch_attempts,
+		   s.direct_empty_batches, s.direct_batch_prepared, s.direct_batch_accepted);
 	seq_printf(out, "direct_batch_size=%u coordinator_batch_limit=%u "
 		   "coordinator_max_wait_ns=%u event_active_poll=%u\n",
 		   o->direct_batch_size, o->coordinator_batch_limit,

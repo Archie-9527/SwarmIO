@@ -294,7 +294,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(values['nand_worker_cpus'], '9-16')
         self.assertEqual(values['coordinator_cpu'], '17')
         module.validate(values, 128)
-        for key, value in (('direct_batch_size', '33'), ('coordinator_batch_limit', '0'),
+        for key, value in (('direct_retry_filter', '2'), ('direct_batch_size', '33'), ('coordinator_batch_limit', '0'),
                            ('event_active_poll', '2'), ('coordinator_max_wait_ns', '4294967296')):
             with self.assertRaises(ValueError):
                 module.validate(dict(values, **{key: value}), 128)
@@ -411,7 +411,7 @@ class LoadTests(unittest.TestCase):
 
             (Path(tmp) / 'configs').symlink_to(ROOT / 'configs')
             opt4 = args('-i', 'configs/read-ftl-opt4-4d4w8n1c.conf')
-            for arg in ('direct_batch_size=32', 'coordinator_batch_limit=768',
+            for arg in ('direct_retry_filter=1', 'direct_batch_size=32', 'coordinator_batch_limit=768',
                         'coordinator_max_wait_ns=100000', 'event_active_poll=1'):
                 self.assertIn(arg, opt4)
             ftl = args('-i', 'configs/read-ftl.conf')
@@ -521,10 +521,17 @@ class StageOneCounters(unittest.TestCase):
         def direct(n):
             return event_snapshot(n, n - 1) + (
                 f"enable_direct_channel_dispatch=1 direct_entries={n} direct_owner_entries={n} "
+                f"window_open_ns={n} window_owners_ns={13*n} window_merge_publish_ns={20*n} window_close_ns={n}\n"
+                f"direct_batch_attempts={2*n} direct_empty_batches={n} direct_retry_skips={7*n} "
+                f"direct_batch_prepared={3*n} direct_batch_accepted={n} "
                 f"direct_requests={n} direct_commits={n} direct_pending_fragments=0 direct_peak_queue={n}\n"
                 f"coordinator_timeout_opens={n} coordinator_hold_ns={n * 40}\n")
 
         stats, mode = counters(direct(1), direct(3), 2, 512, 0)
+        self.assertEqual((stats['window_owners_ns'], stats['window_merge_publish_ns']), (26, 40))
+        self.assertEqual((stats['direct_retry_skips'], stats['direct_batch_attempts'],
+                          stats['direct_empty_batches'], stats['direct_batch_prepared'],
+                          stats['direct_batch_accepted']), (14, 4, 2, 6, 2))
         self.assertEqual((mode, stats['direct_entries'], stats['direct_peak_queue'],
                           stats['coordinator_hold_ns']), ('delta', 2, 3, 80))
         with self.assertRaises(ValueError):

@@ -78,7 +78,8 @@ def validate(values, wq_limit):
         if not re.fullmatch(pattern, value):
             raise ValueError(f'无效配置 {key}={value!r}')
     for key, lo, hi in [('direct_batch_size', 1, 32), ('coordinator_batch_limit', 1, 65536),
-                        ('coordinator_max_wait_ns', 0, 2**32 - 1), ('event_active_poll', 0, 1)]:
+                        ('coordinator_max_wait_ns', 0, 2**32 - 1), ('event_active_poll', 0, 1),
+                        ('direct_retry_filter', 0, 1)]:
         if key in values and not lo <= int(values[key]) <= hi:
             raise ValueError(f'{key} 需要在 {lo}..{hi} 范围内')
     for key in ('use_disp_dma', 'use_worker_dma'):

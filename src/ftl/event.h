@@ -45,7 +45,7 @@ struct rftl_options {
 	/* Derived from the device topology, not a module parameter. */
 	u32 dispatcher_count;
 	u32 direct_batch_size, coordinator_batch_limit, coordinator_max_wait_ns;
-	bool event_active_poll;
+	bool event_active_poll, direct_retry_filter;
 };
 
 #define RFTL_OPTIONS_DEFAULT                 \
@@ -125,6 +125,10 @@ struct rftl_event_stats {
 	u64 lookup_merge_only_batches, lookup_merge_only_items;
 	u64 lookup_sort_then_merge_batches, lookup_sort_then_merge_items;
 	u64 window_io_completed, window_io_max;
+	u64 direct_retry_skips, direct_batch_attempts, direct_empty_batches;
+	u64 direct_batch_prepared, direct_batch_accepted;
+	/* Disjoint wall-time intervals for completed coordinator windows. */
+	u64 window_open_ns, window_owners_ns, window_merge_publish_ns, window_close_ns;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -165,6 +169,7 @@ struct rftl_direct_read {
 	u64 slba, *target;
 };
 u32 rftl_direct_batch_size(const struct read_ftl *ftl);
+bool rftl_direct_defer_read(struct read_ftl *ftl, u32 dispatcher, u64 slba);
 u32 rftl_submit_direct_batch(struct read_ftl *ftl, u32 dispatcher,
 			     const struct rftl_direct_read *reads, u32 count);
 bool rftl_role_busy(const struct read_ftl *ftl);

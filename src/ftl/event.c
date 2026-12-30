@@ -162,7 +162,8 @@ struct rftl_direct_queue {
 	struct rftl_direct_desc *entries;
 	u32 capacity, head, tail, cut;
 	/* Adjacent channels have different consumers. */
-	char padding[40];
+	u64 retry_skips; /* Only the lane's Dispatcher writes this. */
+	char padding[32];
 };
 
 struct rftl_engine {
@@ -372,6 +373,7 @@ void rftl_event_reset(struct read_ftl *f)
 						     e->direct_capacity;
 				q->capacity = e->direct_capacity;
 				q->head = q->tail = 0;
+				q->retry_skips = 0;
 			}
 	}
 	if (e->worker_generation)
@@ -689,6 +691,8 @@ void rftl_event_snapshot(struct read_ftl *f, struct rftl_event_stats *out)
 	}
 	spin_lock(&e->admission_lock);
 	*out = e->stats;
+	for (i = 0; i < e->direct_queues; i++)
+		out->direct_retry_skips += READ_ONCE(e->direct[i].retry_skips);
 	if (e->worker_polls)
 		for (i = 0; i < e->o.worker_count; i++)
 			out->local_worker_polls +=
@@ -2013,6 +2017,31 @@ u32 rftl_direct_batch_size(const struct read_ftl *f)
 		f->engine->o.direct_batch_size : 1;
 }
 
+/* Single producer for this row. A failed commit has already notified
+ * the coordinator. While that hint is set, check the first validated read
+ * before copying a whole batch. Never reserve a slot here. An owner may
+ * advance head immediately after this check, so retry on the next SQ scan.
+ * Once a cut clears the hint the locked path can signal pressure again. */
+bool rftl_direct_defer_read(struct read_ftl *f, u32 dispatcher, u64 slba)
+{
+	struct rftl_engine *e = f->engine;
+	struct rftl_direct_queue *q;
+	struct rftl_ppa a;
+	u32 next;
+
+	if (!e || !e->o.direct_retry_filter || !READ_ONCE(e->direct_blocked) ||
+	    !e->direct || dispatcher >= e->o.dispatcher_count ||
+	    rftl_validate(f, slba, RFTL_SECTOR) != RFTL_OK)
+		return false;
+	a = rftl_lookup(f, slba / (f->g.logical_page_bytes / RFTL_SECTOR));
+	q = direct_queue(e, dispatcher, a.channel);
+	next = q->tail + 1 == q->capacity ? 0 : q->tail + 1;
+	if (next != smp_load_acquire(&q->head))
+		return false;
+	WRITE_ONCE(q->retry_skips, q->retry_skips + 1);
+	return true;
+}
+
 /* Fixed-size 512 B reads only. Resolve immutable mapping in parallel before
  * the lock. A window cannot split this prefix or see a rejected suffix. */
 u32 rftl_submit_direct_batch(struct read_ftl *f, u32 dispatcher,
@@ -2044,6 +2073,11 @@ u32 rftl_submit_direct_batch(struct read_ftl *f, u32 dispatcher,
 					  &ppas[i], 1, NULL, true))
 			break;
 	}
+	e->stats.direct_batch_attempts++;
+	e->stats.direct_batch_prepared += n;
+	e->stats.direct_batch_accepted += i;
+	if (!i)
+		e->stats.direct_empty_batches++;
 	direct_publish_locked(e, i, i);
 	direct_unlock(e, locked);
 	return i;
@@ -3121,6 +3155,7 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 {
 	struct rftl_engine *e = f->engine;
 	u64 wait_start, start = e->o.measure_runtime ? ktime_get_ns() : 0;
+	u64 opened = 0, owners_done = 0, published = 0;
 	u32 generation;
 
 	spin_lock(&e->clock_lock);
@@ -3140,6 +3175,8 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 	e->window_workers = e->o.worker_count;
 	e->window_pending = e->o.worker_count;
 	e->window_time = now;
+	if (e->o.measure_runtime)
+		opened = ktime_get_ns();
 	smp_store_release(&e->window_active, true);
 	spin_unlock(&e->local_lock);
 	spin_unlock(&e->clock_lock);
@@ -3216,7 +3253,11 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 	 * publication, credit return and clearing window_active are serialized
 	 * against snapshot/reset by clock_lock. */
 	spin_lock(&e->clock_lock);
+	if (e->o.measure_runtime)
+		owners_done = ktime_get_ns();
 	local_merge_completions(f, now);
+	if (e->o.measure_runtime)
+		published = ktime_get_ns();
 	{
 		bool empty = true;
 
@@ -3233,8 +3274,12 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 	local_finish_window(f);
 	e->stats.local_windows++;
 	if (e->o.measure_runtime) {
-		u64 elapsed = ktime_get_ns() - start;
+		u64 end = ktime_get_ns(), elapsed = end - start;
 
+		e->stats.window_open_ns += opened - start;
+		e->stats.window_owners_ns += owners_done - opened;
+		e->stats.window_merge_publish_ns += published - owners_done;
+		e->stats.window_close_ns += end - published;
 		e->stats.advance_ns += elapsed;
 		if (elapsed > e->stats.max_advance_ns)
 			e->stats.max_advance_ns = elapsed;

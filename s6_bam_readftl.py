@@ -180,6 +180,9 @@ def counters(before, after, n, size, extra):
         # Only cumulative values belong in the before/after subtraction.
         raw = fields(snap)
         for k in ("direct_commits", "direct_requests", "direct_entries", "direct_owner_entries",
+                  "window_open_ns", "window_owners_ns", "window_merge_publish_ns", "window_close_ns",
+                  "direct_retry_skips", "direct_batch_attempts", "direct_empty_batches",
+                  "direct_batch_prepared", "direct_batch_accepted",
                   "direct_retries", "direct_queue_full", "direct_prepare_ns", "direct_hold_ns",
                   "direct_lock_wait_ns", "direct_prepare_calls", "direct_lock_calls",
                   "coordinator_polls", "coordinator_batch_waits", "coordinator_batch_items",
@@ -210,6 +213,11 @@ def counters(before, after, n, size, extra):
         require(s["direct_requests"] == s["completed"] and
                 s["direct_entries"] == s["direct_owner_entries"] and
                 not s["direct_pending_fragments"], "直投请求或片段未排空")
+    if "direct_batch_attempts" in s:
+        require(0 <= s["direct_empty_batches"] <= s["direct_batch_attempts"] and
+                0 <= s["direct_batch_accepted"] <= s["direct_batch_prepared"] and
+                s["direct_batch_accepted"] <= s["direct_requests"],
+                "直投批次数或接受请求数异常")
     requested = s.get("requested_bytes", s["channel_bytes"])
     # A warm data cache may bypass the medium completely. Whole-page fills
     # can output more than one aligned unit per host sector.

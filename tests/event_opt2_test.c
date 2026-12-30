@@ -1057,6 +1057,10 @@ static void *batch_producer(void *arg)
 				.slba = (i + k) % 8, .target = &p->targets[i + k],
 			};
 		}
+		if (rftl_direct_defer_read(p->f, p->id, reads[0].slba)) {
+			sched_yield();
+			continue;
+		}
 		k = rftl_submit_direct_batch(p->f, p->id, reads, n);
 		if (!k)
 			sched_yield();
@@ -1091,6 +1095,7 @@ static void test_direct_four_producers(bool batched)
 	o.direct_channel_dispatch = true;
 	o.dispatcher_count = 4;
 	o.direct_batch_size = RFTL_DIRECT_BATCH_MAX;
+	o.direct_retry_filter = batched;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
 	assert(!rftl_event_init(&f, &o, 0, 0));
 	for (i = 0; i < 4; i++) {
@@ -1518,6 +1523,8 @@ static void test_coordinator_progress(void)
 	o.worker_count = o.nand_workers = 8;
 	o.dedicated_nand_workers = o.dedicated_coordinator = true;
 	o.generation_fast_poll = o.event_active_poll = true;
+	o.direct_retry_filter = true;
+	o.measure_runtime = true;
 	o.coordinator_max_wait_ns = 100000;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
 	assert(!rftl_event_init(&f, &o, 0, 0));
@@ -1534,11 +1541,23 @@ static void test_coordinator_progress(void)
 		assert(rftl_submit_direct_batch(&f, 0, batch, 32) == (i ? 31 : 32));
 	}
 	assert(targets[63] == 100 && !rftl_backpressured(&f));
+	for (i = 0; i < 1000; i++)
+		assert(rftl_direct_defer_read(&f, 0, 0));
+	assert(!rftl_direct_defer_read(&f, 1, 0));
+	assert(!rftl_direct_defer_read(&f, 0, 32));
+	assert(!rftl_direct_defer_read(&f, 0, ~0ULL));
+	assert(!rftl_direct_defer_read(&f, 4, 0));
+	assert(!rftl_submit_direct_batch(&f, 0, &batch[31], 1));
+	assert(targets[63] == 100);
 	assert(rftl_submit(&f, 1, 32, 512, 100, &targets[64]));
 	assert(rftl_role_busy(&f));
 	rftl_coordinator_poll(&f, 10000000);
 	rftl_event_snapshot(&f, &s);
 	assert(s.coordinator_pressure_opens == 1 && s.completed == 64);
+	assert(!rftl_direct_defer_read(&f, 0, 0));
+	assert(s.direct_retry_skips == 1000 && s.direct_batch_attempts == 3);
+	assert(s.direct_empty_batches == 1 && s.direct_batch_prepared == 65);
+	assert(s.direct_batch_accepted == 63);
 	assert(!rftl_role_busy(&f));
 	assert(rftl_submit(&f, 0, 0, 512, 100, &targets[63]));
 	rftl_coordinator_poll(&f, 20000000);
@@ -1548,8 +1567,10 @@ static void test_coordinator_progress(void)
 	rftl_coordinator_poll(&f, 20100000);
 	rftl_event_snapshot(&f, &s);
 	assert(s.completed == 66 && targets[63] && targets[65]);
+	assert(s.advance_ns > 0 && s.window_open_ns + s.window_owners_ns +
+	       s.window_merge_publish_ns + s.window_close_ns == s.advance_ns);
 	assert(s.coordinator_timeout_opens == 1 && s.coordinator_hold_ns == 100000);
-	assert(s.direct_queue_full == 1 && !s.direct_pending_fragments);
+	assert(s.direct_queue_full == 2 && !s.direct_pending_fragments);
 	assert(s.direct_requests == s.direct_owner_entries && !s.heap_overflow);
 	for (i = 0; i < 8; i++) {
 		atomic_store(&ctx[i].stop, 1);

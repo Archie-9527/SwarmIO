@@ -10,12 +10,21 @@
 
 |参数|17 核默认值|对照方法|
 |---|---:|---|
+|`--direct-retry-filter`|1|压力下先检查队首目标环，设为 0 对照。仅用于批量直投|
 |`--direct-batch-size`|32|设为 1 使用单条提交。适用于固定 Worker 和连续 512 B 读|
 |`--coordinator-batch-limit`|768|设为 1512 比较原先的批量目标。该值不限制实际窗口大小|
 |`--coordinator-max-wait-ns`|100000|设为 0 取消主动等待，队列满、全局背压和到期事件始终优先|
 |`--event-active-poll`|1|设为 0 恢复独立线程每次轮询后睡眠，开启会消耗更多 CPU|
 
 优先关注 `reads_per_commit` 和 `reads_per_window`。前者接近 1 时检查 SQ 是否有连续有效读以及构建选项。`coordinator_pressure_opens` 统计带背压提示的开窗次数，`coordinator_timeout_opens` 统计等待超时开窗次数。`coordinator_hold_ns` 是主动凑批期间的累计时间，可能与 Dispatcher 的工作重叠。`direct_queue_full` 按失败尝试计数，局部重试可使该值升高。`direct_peak_queue` 与 `window_io_max` 是模块快照峰值。
+
+### 直投重试诊断
+
+建议用相同负载和绑核分别测 `--direct-retry-filter 0` 和 `--direct-retry-filter 1`。每轮先预热再跑三次，比较主读吞吐中位数、迟到率及 `admission_us_per_read`。该指标是按全部读平均的模型水位修正量，不代表 GPU 实际延迟。保留 SQ 初次取回时间。
+
+- `direct_retry_skips` 统计在复制请求和提交锁之前暂缓的 SQ 扫描次数，同一条请求可被重复观察。`direct_queue_full` 只统计进入提交锁后发现空间不足的次数。
+- `empty_batch_pct` 是进入提交锁后一个请求都没能提交的批次占比。`prepared_per_accepted` 是批量路径准备的条目数除以实际接受数。
+- 诊断轮单独在 load 后追加 `--measure-runtime` 即可。多线程窗口的 `window_open_pct`、`window_owners_pct`、`window_merge_publish_pct`、`window_close_pct` 以 advance_ns 为分母，分别对应开窗、发布窗口至所有者完成且协调者重新取得时钟锁、完成归并与 PCIe 发布、收尾回收四段。凑批在开窗前，单列为 coordinator_hold_ns。正式吞吐比较关闭两项计时。
 
 ## 1. 普通用户构建和离线测试
 

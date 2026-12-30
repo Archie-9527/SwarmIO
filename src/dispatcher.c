@@ -1201,6 +1201,11 @@ static int dispatch_direct_reads(int sqid, int first, int available,
 		if (next == head || sq->statuses[first + n] ||
 		    cmd->common.opcode != nvme_cmd_read || cmd->rw.length)
 			break;
+		if (!n && rftl_direct_defer_read(ftl, dispatcher->id,
+						 le64_to_cpu(cmd->rw.slba))) {
+			*blocked = true;
+			return 0;
+		}
 		w->cmd = *cmd;
 		w->cqe.sq_id = sqid;
 		w->cqe.command_id = cmd->rw.command_id;

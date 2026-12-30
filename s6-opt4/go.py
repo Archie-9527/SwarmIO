@@ -36,7 +36,7 @@ execution = ('event_parallel_channels', 'event_pool_backpressure', 'event_measur
              'generation_fast_poll', 'pcie_cross_ready_batch',
              'enable_owner_lookup_flush', 'enable_direct_channel_dispatch',
              'enable_dedicated_nand_workers', 'nand_workers',
-             'enable_dedicated_coordinator', 'direct_batch_size',
+             'enable_dedicated_coordinator', 'direct_batch_size', 'direct_retry_filter',
              'coordinator_max_wait_ns', 'coordinator_batch_limit', 'event_active_poll')
 profiles = dict(variants())
 profiles['stage1'] = dict(profiles['legacy'], mapping_mode='arithmetic')
@@ -116,7 +116,8 @@ def apply_topology(values, args, for_plan=False):
     direct = values['enable_direct_channel_dispatch'] == '1'
     dedicated = (values['enable_dedicated_nand_workers'] == '1' or
                  values['enable_dedicated_coordinator'] == '1')
-    values.update(direct_batch_size=str(args.direct_batch_size if direct else 1),
+    values.update(direct_retry_filter=str(args.direct_retry_filter if direct and args.direct_batch_size > 1 else 0),
+                  direct_batch_size=str(args.direct_batch_size if direct else 1),
                   coordinator_batch_limit=str(args.coordinator_batch_limit),
                   coordinator_max_wait_ns=str(args.coordinator_max_wait_ns),
                   event_active_poll=str(args.event_active_poll if dedicated else 0))
@@ -237,7 +238,7 @@ def plan(args):
                   f"direct={cfg['enable_direct_channel_dispatch']} "
                   f"workers_req={cfg['event_workers']} batch={cfg['direct_batch_size']} "
                   f"limit={cfg['coordinator_batch_limit']} wait_ns={cfg['coordinator_max_wait_ns']} "
-                  f"active_poll={cfg['event_active_poll']}")
+                  f"active_poll={cfg['event_active_poll']} retry_filter={cfg['direct_retry_filter']}")
             if not args.verbose:
                 continue
             total_wq = int(cfg['dsa_num_grps_per_dev']) * sum(
@@ -407,11 +408,22 @@ def bench(args):
                 ('issue_checks', 'ready_checks', 'gap_checks')) / n, 3)
             if stats.get('direct_commits'):
                 stats['reads_per_commit'] = round(stats['direct_requests'] / stats['direct_commits'], 2)
+            if stats.get('direct_batch_attempts'):
+                stats['empty_batch_pct'] = round(100 * stats['direct_empty_batches'] /
+                                                 stats['direct_batch_attempts'], 2)
+                if stats['direct_batch_accepted']:
+                    stats['prepared_per_accepted'] = round(stats['direct_batch_prepared'] /
+                                                          stats['direct_batch_accepted'], 3)
             if stats.get('local_windows'):
                 stats['reads_per_window'] = round(n / stats['local_windows'], 2)
+            if 'admission_delay_ns' in stats:
+                stats['admission_us_per_read'] = round(stats['admission_delay_ns'] / n / 1000, 2)
             stats['late_percent'] = round(100 * stats['late_admissions'] / n, 3)
             if stats['advance_ns']:
                 stats['advance_ns_per_io'] = round(stats['advance_ns'] / n, 2)
+                if stats.get('window_owners_ns'):
+                    for key in ('window_open', 'window_owners', 'window_merge_publish', 'window_close'):
+                        stats[key + '_pct'] = round(100 * stats[key + '_ns'] / stats['advance_ns'], 2)
             stats['snapshot_peaks'] = {k:int(s6.fields(after)[k]) for k in
                 ('peak_pending','peak_active','max_admission_delay_ns','max_advance_ns')}
         result = dict(profile=saved['profile'],commit=commit,threads=threads,reqs=reqs,
@@ -421,9 +433,12 @@ def bench(args):
         print(saved['profile'], f'{rate/1e6:.3f} MIOPS', {k:stats[k] for k in
               ('backfills','pipeline_reads','data_hits','map_hits','retries','pressure_stops',
                'assisted_runs','checks_per_io','late_percent','advance_ns_per_io',
+               'window_open_pct','window_owners_pct','window_merge_publish_pct','window_close_pct',
                'local_windows','coordinator_polls',
                'coordinator_batch_waits','coordinator_batch_items','window_io_completed',
                'coordinator_pressure_opens','coordinator_timeout_opens','coordinator_hold_ns',
+               'direct_retry_skips','direct_batch_attempts','direct_empty_batches',
+               'empty_batch_pct','prepared_per_accepted','admission_us_per_read',
                'reads_per_commit','reads_per_window','direct_lock_wait_ns','direct_hold_ns',
                'window_io_max','direct_commits','direct_entries',
                'direct_queue_full','direct_pending_fragments',
@@ -438,6 +453,8 @@ def main():
         p = sub.add_parser(action)
         if action in ('plan', 'load'):
             add_topology_args(p)
+            p.add_argument('--direct-retry-filter', type=int, choices=(0, 1), default=1,
+                           help='直投队列满时，在复制整批前检查队首目标通道，0 关闭')
             p.add_argument('--direct-batch-size', type=int, default=32, help='512 B 直投每批 1..32')
             p.add_argument('--coordinator-batch-limit', type=int, default=768)
             p.add_argument('--coordinator-max-wait-ns', type=int, default=100000)
