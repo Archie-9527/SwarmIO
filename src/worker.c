@@ -992,19 +992,23 @@ static int swarmio_nand_thread_fn(void *data)
 	struct swarmio_event_thread *thread = data;
 
 	while (!kthread_should_stop()) {
+		bool busy = false;
+
 		if (READ_ONCE(vdev->is_threads_initialized)) {
 			struct read_ftl *ftl = vdev->ns[0].ftl;
 
-			if (ftl && ftl->engine)
-				rftl_nand_poll_worker(ftl, ktime_get_ns(),
-						      thread->id,
+			if (ftl && ftl->engine) {
+				rftl_nand_poll_worker(ftl, ktime_get_ns(), thread->id,
 						      vdev->num_nand_workers_initialized);
+				busy = rftl_role_busy(ftl);
+			}
 		}
-		/* Dedicated owners otherwise spin tens of millions of times per
-		 * second on the published window scalars. A short sleep keeps
-		 * the barrier response time in microseconds without burning the
-		 * whole core between windows. */
-		usleep_range(1, 2);
+		if (busy) {
+			cpu_relax();
+			cond_resched();
+		} else {
+			usleep_range(1, 2);
+		}
 		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
 				      &vdev->wait_queue);
 	}
@@ -1014,13 +1018,22 @@ static int swarmio_nand_thread_fn(void *data)
 static int swarmio_coordinator_thread_fn(void *data)
 {
 	while (!kthread_should_stop()) {
+		bool busy = false;
+
 		if (READ_ONCE(vdev->is_threads_initialized)) {
 			struct read_ftl *ftl = vdev->ns[0].ftl;
 
-			if (ftl && ftl->engine)
+			if (ftl && ftl->engine) {
 				rftl_coordinator_poll(ftl, ktime_get_ns());
+				busy = rftl_role_busy(ftl);
+			}
 		}
-		usleep_range(1, 2);
+		if (busy) {
+			cpu_relax();
+			cond_resched();
+		} else {
+			usleep_range(1, 2);
+		}
 		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
 				      &vdev->wait_queue);
 	}

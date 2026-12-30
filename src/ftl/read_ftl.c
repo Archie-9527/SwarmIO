@@ -102,6 +102,10 @@ module_param_named(enable_direct_channel_dispatch, options.direct_channel_dispat
 module_param_named(enable_dedicated_nand_workers, options.dedicated_nand_workers, bool, 0444);
 module_param_named(nand_workers, options.nand_workers, uint, 0444);
 module_param_named(enable_dedicated_coordinator, options.dedicated_coordinator, bool, 0444);
+EVENT_PARAM(direct_batch_size, uint);
+EVENT_PARAM(coordinator_batch_limit, uint);
+EVENT_PARAM(coordinator_max_wait_ns, uint);
+EVENT_PARAM(event_active_poll, bool);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -514,6 +518,13 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   completion_mode, o->bulk_reclaim, o->lookup_ordered_append,
 		   o->local_accounting, o->generation_fast_poll,
 		   o->pcie_cross_ready_batch);
+	seq_printf(out, "direct_batch_size=%u coordinator_batch_limit=%u "
+		   "coordinator_max_wait_ns=%u event_active_poll=%u\n",
+		   o->direct_batch_size, o->coordinator_batch_limit,
+		   o->coordinator_max_wait_ns, o->event_active_poll);
+	seq_printf(out, "coordinator_pressure_opens=%llu coordinator_timeout_opens=%llu "
+		   "coordinator_hold_ns=%llu\n", s.coordinator_pressure_opens,
+		   s.coordinator_timeout_opens, s.coordinator_hold_ns);
 	seq_printf(out, "enable_owner_lookup_flush=%u lookup_owner_flushes=%llu\n",
 		   o->owner_lookup_flush, s.lookup_owner_flushes);
 	seq_printf(out, "enable_direct_channel_dispatch=%u direct_dispatchers=%u "

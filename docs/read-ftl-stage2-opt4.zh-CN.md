@@ -20,8 +20,12 @@
 |`dispatcher_cpus`、`dma_worker_cpus`|空|同时提供时覆盖原 D/W 绑定；数量分别等于 Dispatcher 数和 DMA Worker 数|
 |`nand_worker_cpus`|空|仅在独立 N 时提供，核数等于 `nand_workers`|
 |`coordinator_cpu`|-1|仅独立 C 时提供；关闭时必须为 -1|
+|`direct_batch_size`|1|1 至 32，s6 直投默认 32，1 走单条提交|
+|`coordinator_batch_limit`|768|1 至 65536，独立协调者主动凑批的目标上限|
+|`coordinator_max_wait_ns`|100000|从首次观察待处理输入开始，0 表示不主动等待|
+|`event_active_poll`|0|s6 使用独立 N 或 C 时默认 1|
 
-所有新增开关默认关闭。P0 并发安全修复始终保留，不因消融而恢复无锁读日历。channel_local 继续拒绝 Stage4 数据/映射缓存、填充合并、DRAM 时延或争用。非法组合返回 `-EINVAL`，不静默降级。
+表内为内核默认值，s6-opt4/go.py 和 17 核示例显式启用批量提交和活跃轮询。P0 并发安全修复始终保留，不因消融而恢复无锁读日历。channel_local 继续拒绝 Stage4 数据/映射缓存、填充合并、DRAM 时延或争用。非法组合返回 `-EINVAL`，不静默降级。
 
 `event_workers` 保留“实际事件所有者数”的旧语义，并额外回读 `event_workers_requested`。独立 N 时 `event_workers` 可以请求 0 或与 `nand_workers` 相同；内核实现在 `rftl_init_namespace` 中决定生效值，事件引擎再次校验。
 
@@ -57,15 +61,15 @@
 
 - 每个 Dispatcher × Channel 一条有界 SPSC 环，容量 64；总队列数为 `num_service_units × num_channels`。
 - 提交者在短提交锁下校验完整请求资源和所有目标队列空间；锁内不推进 SQ、不整批复制、不清零 job、不排序。
-- 整请求先取得稳定 host、全部 job、全部片段额度和所有目标队列空间；队列满或额度不足时只返回失败并设置背压，不产生半条可见请求。
-- 新开窗口在提交锁下取得唯一 `direct_seq` 截面，记录上一窗口水位作为该窗口基准；新提交只能进入下个窗口。窗口按提交序号合并同一 Channel 的 Dispatcher 队列，保持跨生产者确定性。
+- 每个请求先取得稳定 host、全部 job、片段额度及目标队列空间。任一环满仅阻塞当前 SQ 的未提交后缀，并提示协调者尽快消费。全局额度不足时保留原全局背压。关窗时同步归还 job 和额度。
+- 协调者在提交锁下保存每条环的 tail 和上一轮水位。所有者连续消费截面内的片段，归并键采用 (when, 全局片段提交序号)。同一请求的所有片段连续编号。启用 lookup_ordered_append 时按已有单调段归并，保留残批逆序和历史 LOOKUP 的排序规则。
 - 所有者独占：从队列取出片段、初始化 `event_job`、计算 `when`、把 host 的不可变请求键复制到描述符，避免完成 union 改写造成竞态；再进入该 Channel 的 LOOKUP 整理、heap 与日历。协调者不再逐 host 遍历 incoming 做接纳。
-- 保留原原到达时间、控制器/映射时延、同批合并键、epoch 屏障、单片段 fast 标记、Worker 槽 target 发布、PCIe 串行递推和 private_merge 完成键。
+- 保留原到达时间、控制器/映射时延、同批合并键、epoch 屏障、单片段 fast 标记、Worker 槽 target 发布、PCIe 串行递推和 private_merge 完成键。
 - 新增直投统计：提交请求/片段、所有者消费、队列满/重试、当前/峰值占用、队列容量与 Dispatcher 数。
 
-已知边界（必须作为未完成项对待）：
+批量提交及适用范围
 
-- 静态 L2P 查表与逻辑页分片已在 Dispatcher 侧、提交锁外生成到栈上私有 `rftl_direct_plan`；短提交锁内只做额度/队列校验、host/job 预留、序号分配、描述符复制和队尾发布。Dispatcher 直投时不再持整批 SQ 锁，每个请求做一次短提交；没有实现跨多个请求的合并提交批次 API。跨 Dispatcher 的自由竞争按实际提交序号进入窗口，固定输入顺序由受控测试和 4 生产者回放验证，不能把并发自然调度顺序当作与旧批锁逐时一致。
+- 固定 Worker、聚合取 SQE、聚合定时且未编入 profile_req 的路径可以将同一 SQ 的连续 512 B 有效读合成一个提交前缀。地址查表和 Worker 槽准备在锁外执行，按成功前缀推进 SQ head 和 Worker tail。提交锁仍保护全局额度、host、job、描述符和队尾。其他命令保持逐条派发。direct_commits 按非空前缀计数，direct_requests 按成功主机请求计数。
 - 第一版直投保持保守单窗口协议，没有跨窗口重叠、动态迁移或跨窗口并行。
 
 验证：
@@ -86,8 +90,8 @@
 - 事件模型新增 `rftl_nand_poll_worker`、`rftl_coordinator_poll`、角色查询接口。
 - 独立 N 时 DMA Worker 不再推进 local 日历，只保留 DMA/CQ 处理；N 线程使用 `nand_workers` 个静态所有者。
 - 独立 C 时由 C 线程独占开窗/封窗/完成归并/PCIe 发布；所有者只参与窗口，单所有者也不能绕过 C 的 solo 快路径。关闭 C 时仍由所有者兼任协调者。
-- 独立 C 不会在每次提交后立即开窗：没有已到期日历事件时，先积累到 `min(pool*3/8, direct队列容量*3/4)` 个已提交片段，或等待最多 2 ms 的低负载回退；已到期事件仍立即开窗，避免延迟模拟时钟。实测 250,033 个窗口/16.8M 读的抖动由此前的逐提交开窗引起，本策略用于把窗口批量拉回与基线相近的规模。
-- 独立 N/C 内核线程在每轮轮询后短暂 `usleep_range(1,2)`，不再长期满速空转窗口标志；这避免 8 个 N owner 在 C 批处理等待期间产生数十亿次空轮询和缓存行争用，窗口响应仍为微秒级。
+- 协调者遇到到期事件、队列满或全局背压时立即尝试开窗。其余情况下，批量目标受池容量 3/8、直投可用队列容量 3/4 和 coordinator_batch_limit 限制。等待从首次观测非空开始，后续新增请求不延长截止时间。调度抖动会影响真实开窗时刻。
+- event_active_poll 开启时，有排队工作或窗口正在执行的独立线程用 cpu_relax 和 cond_resched 轮询。空闲或关闭该选项时沿用 usleep_range(1,2)。此项会增加活跃期间的 CPU 占用。
 - 四种 N/C 组合都在事件模型中验证；单所有者 + 独立 C 单独验证。
 - 内核线程创建在事件池和拓扑初始化之后、开始处理请求之前完成；第 k 个 N 或 C 创建失败会逆序 `kthread_stop` 已创建者并清理数组/指针。
 - 绑定 N 使用 `nand_worker_cpus`，C 使用 `coordinator_cpu`，D/W 使用显式列表或旧 `cpus`；显式列表数量、在线情况和互斥由 main 校验，N/C 角色要求由 read_ftl 初始化校验。
@@ -106,6 +110,7 @@
 
 已提供：
 
+- 协调者新增 `coordinator_pressure_opens`、`coordinator_timeout_opens` 和 `coordinator_hold_ns`。最后一项累加从首次观察后决定等待到开窗前的时间，包含调度等待，可能与各 Dispatcher 执行重叠。
 - D/直投：`direct_prepare_ns`、`direct_lock_wait_ns`、`direct_hold_ns`、调用次数、提交批次/请求/片段、队列满与重试、当前/峰值队列占用。计时仅在 `event_profile=1` 时采样，关闭时不读这段时钟。
 - N/LOOKUP：所有者 flush 次数；LOOKUP 三类路径 `lookup_direct_*`、`lookup_merge_only_*`、`lookup_sort_then_merge_*` 的批次数和条目数；现有 heap/阶段计时保留。
 - C/窗口：窗口数、每窗口完成 I/O 累计/最大值、等待/归并/发布/回收的现有 profile 计数、窗口开始偏斜和最慢所有者跨度。

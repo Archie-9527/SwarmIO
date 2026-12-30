@@ -4,6 +4,19 @@
 
 基准提交固定为 `ad8f5a8ca2f1d72b3eda8fe0d3515fe2d12b8582`。旧 `s6-opt3/` 保留，不被本工具覆盖。当前单 DSA 服务器 NUMA 0 的 CPU 为 `0-19,40-59`，其中 `40-59` 是 `0-19` 的 SMT 同胞。下面固定每物理核只用一次，角色使用 `1-17`，避开 CPU0、18-19 及其同胞 `40-59`；若实测拓扑变化，按 `lscpu -e` 调整。
 
+## 直投调优
+
+直接沿用下文的 `local4_opt4_n8_c` 命令即可。新参数可以追加在 `plan` 或 `load` 后，加载后会从 /proc 回读。每次切换参数前先确保旧实例已经排空并卸载。
+
+|参数|17 核默认值|对照方法|
+|---|---:|---|
+|`--direct-batch-size`|32|设为 1 使用单条提交。适用于固定 Worker 和连续 512 B 读|
+|`--coordinator-batch-limit`|768|设为 1512 比较原先的批量目标。该值不限制实际窗口大小|
+|`--coordinator-max-wait-ns`|100000|设为 0 取消主动等待，队列满、全局背压和到期事件始终优先|
+|`--event-active-poll`|1|设为 0 恢复独立线程每次轮询后睡眠，开启会消耗更多 CPU|
+
+优先关注 `reads_per_commit` 和 `reads_per_window`。前者接近 1 时检查 SQ 是否有连续有效读以及构建选项。`coordinator_pressure_opens` 统计带背压提示的开窗次数，`coordinator_timeout_opens` 统计等待超时开窗次数。`coordinator_hold_ns` 是主动凑批期间的累计时间，可能与 Dispatcher 的工作重叠。`direct_queue_full` 按失败尝试计数，局部重试可使该值升高。`direct_peak_queue` 与 `window_io_max` 是模块快照峰值。
+
 ## 1. 普通用户构建和离线测试
 
 ```bash
@@ -151,5 +164,5 @@ sudo bash scripts/load.sh --unload
 - 8N 归属 8 个 Channel，每个 Channel 一个静态所有者；4N 时每个所有者处理两个 Channel。
 - 扩大 W（W12_4/W12_8）、缩小描述符预算（D15）、固定 N 加 W/W21 都由 `--workers-per-su`、`--num-dma-descs-per-worker` 和 profile 组合；X25 需要 `--dsa-num-devs 2 --num-service-units 8 --workers-per-su 1`，若机器没有第二台可用 DSA 则跳过，不要伪造 DSA 数量。
 - 直投第一版仍依赖 `owner_lookup_flush` 与 `event_batch`；非法组合由内核和本工具明确拒绝。
-- `P4` 的 LOOKUP 有序段归并（`enable_lookup_run_merge`）和完成流/发布融合（`enable_fused_completion_publish`）按任务书须在 P0–P3 通过后按服务器测量决定；本版本没有实现这两个开关，也不接受这两个模块参数。本版本只包含 P0–P3。20 MIOPS 是研究目标，不构成验收保证。
+- 直投开启 lookup_ordered_append 时会利用已有单调段归并。跨通道完成归并与 PCIe 发布保持原路径。
 - 诊断已覆盖直投准备/锁等待/持锁、LOOKUP 三类路径和每窗口 I/O 汇总；逐窗口 D 批长/背压时长、逐代号 N 输入/空窗/偏斜、W 的专用 DMA/target/CQ 重试累计尚未补齐，详见 `docs/read-ftl-stage2-opt4.zh-CN.md`。

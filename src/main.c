@@ -592,7 +592,7 @@ void swarmio_show_role_cpus(struct seq_file *out)
 		seq_printf(out, "%sD%u:%u", i ? "," : "", i,
 			   vdev->dispatchers[i].cpu_id);
 	for (i = 0; i < vdev->num_workers_initialized; i++)
-		seq_printf(out, "%sW%u:%u", i ? "," : "",
+		seq_printf(out, ",W%u:%u",
 			   i, vdev->workers[i].cpu_id);
 	for (i = 0; i < vdev->num_nand_workers_initialized; i++)
 		seq_printf(out, ",N%u:%u", i,

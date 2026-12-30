@@ -7,6 +7,7 @@
 enum rftl_replace { RFTL_LRU, RFTL_FIFO, RFTL_RANDOM_WAY };
 enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
 #define RFTL_DIRECT_QUEUE_ENTRIES 64U
+#define RFTL_DIRECT_BATCH_MAX 32U
 enum rftl_completion_mode {
 	RFTL_COMPLETION_SHARED_SORT,
 	RFTL_COMPLETION_PRIVATE_SORT,
@@ -43,10 +44,15 @@ struct rftl_options {
 	u32 worker_count_requested, nand_workers;
 	/* Derived from the device topology, not a module parameter. */
 	u32 dispatcher_count;
+	u32 direct_batch_size, coordinator_batch_limit, coordinator_max_wait_ns;
+	bool event_active_poll;
 };
 
 #define RFTL_OPTIONS_DEFAULT                 \
 	{ .parallel_channels = true,         \
+	  .direct_batch_size = 1,            \
+	  .coordinator_batch_limit = 768,    \
+	  .coordinator_max_wait_ns = 100000, \
 	  .pool_backpressure = true,         \
 	  .page_buffer_slots = 1,            \
 	  .event_pool_entries = 4096,        \
@@ -110,6 +116,7 @@ struct rftl_event_stats {
 	u64 direct_owner_entries, direct_retries, direct_queue_full;
 	u64 direct_pending_fragments, direct_peak_queue;
 	u64 coordinator_polls;
+	u64 coordinator_pressure_opens, coordinator_timeout_opens, coordinator_hold_ns;
 	u64 coordinator_batch_waits, coordinator_batch_items;
 	/* Opt4 diagnostic counters. Timers are sampled only with event_profile. */
 	u64 direct_prepare_ns, direct_lock_wait_ns, direct_hold_ns;
@@ -152,6 +159,15 @@ bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 byte
 			u64 *target);
 bool rftl_submit(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 		 u64 *target);
+/* Each target is a reserved, unpublished DMA worker slot. Its input
+ * value is the SQ arrival. Only accepted slots are changed to pending. */
+struct rftl_direct_read {
+	u64 slba, *target;
+};
+u32 rftl_direct_batch_size(const struct read_ftl *ftl);
+u32 rftl_submit_direct_batch(struct read_ftl *ftl, u32 dispatcher,
+			     const struct rftl_direct_read *reads, u32 count);
+bool rftl_role_busy(const struct read_ftl *ftl);
 bool rftl_submit_direct(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes,
 			u64 arrival, u64 *target);
 void rftl_barrier(struct read_ftl *ftl);

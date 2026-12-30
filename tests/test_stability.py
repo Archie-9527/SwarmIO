@@ -25,6 +25,94 @@ class StabilityTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
+    def test_direct_dispatch_worker_prefix(self):
+        stubs = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <assert.h>
+typedef uint32_t u32;
+typedef unsigned long long u64;
+#define RFTL_DIRECT_BATCH_MAX 32
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, x) (*(p) = (x))
+#define le64_to_cpu(x) (x)
+#define unlikely(x) (x)
+#define __get_worker(sqid, d) 0
+#define nvme_cmd_read 2
+struct rftl_direct_read { u64 slba, *target; };
+struct nvme_command { struct { int opcode; } common; struct { u64 slba; int length, command_id; } rw; };
+struct nvme_submission_queue {
+    struct nvme_command cmd_buffer[8]; int *statuses; u64 nsecs_targets[8];
+    int cqid, queue_size, sq_head;
+};
+struct swarmio_io_work {
+    struct nvme_command cmd;
+    struct { int sq_id, command_id, status; } cqe;
+    int cqid, is_internal, is_issued, is_copied, is_completed;
+    u64 nsecs_target;
+};
+struct swarmio_worker_local_queue { struct swarmio_io_work works[5]; unsigned short size, head, tail; };
+struct swarmio_worker { struct swarmio_worker_local_queue local_queue; };
+struct swarmio_dispatcher { struct swarmio_worker *workers[1]; int id; };
+struct read_ftl { int dummy; };
+static struct { struct { struct read_ftl *ftl; } ns[1]; struct nvme_submission_queue *sqes[2]; } dev, *vdev=&dev;
+static u32 rftl_direct_batch_size(struct read_ftl *ftl) { return 32; }
+static int limit, attempted;
+static u32 rftl_submit_direct_batch(struct read_ftl *f, u32 d, struct rftl_direct_read *r, u32 count) {
+    attempted=count;
+    u32 i=0;
+    for (; i<count && i<limit; i++) {
+        assert(*r[i].target == r[i].slba + 1000);
+        *r[i].target=0;
+    }
+    return i;
+}
+"""
+        exercise = r"""
+int main(void) {
+    struct swarmio_worker w = { .local_queue={.size=5,.head=3,.tail=4} };
+    struct swarmio_dispatcher d = { .workers={&w} };
+    struct swarmio_worker_local_queue *q=&w.local_queue;
+    int status[8]={0};
+    struct nvme_submission_queue sq={.statuses=status,.cqid=7,.queue_size=8,.sq_head=3};
+    vdev->sqes[1]=&sq;
+    for(int i=0;i<8;i++){
+        sq.cmd_buffer[i].common.opcode=nvme_cmd_read;
+        sq.cmd_buffer[i].rw.slba=i;
+        sq.cmd_buffer[i].rw.command_id=123+i;
+        sq.nsecs_targets[i]=1000+i;
+    }
+    bool blocked=false;
+    limit=2;
+    assert(dispatch_direct_reads(1,3,5,&d,&blocked)==2 && blocked && attempted==3);
+    assert(q->tail==1 && sq.sq_head==5 && q->works[0].cqe.command_id==127);
+    assert(!q->works[4].nsecs_target && q->works[1].nsecs_target==1005);
+    assert(sq.nsecs_targets[5]==1005);
+    blocked=false;
+    limit=0;
+    assert(!dispatch_direct_reads(1,5,3,&d,&blocked) && blocked);
+    assert(q->tail==1 && sq.sq_head==5);
+    blocked=false;
+    limit=32;
+    q->head=0;
+    status[6]=11;
+    assert(dispatch_direct_reads(1,5,3,&d,&blocked)==1 && !blocked);
+    assert(!dispatch_direct_reads(1,6,2,&d,&blocked));
+    status[6]=0;
+    sq.cmd_buffer[6].common.opcode=0;
+    assert(!dispatch_direct_reads(1,6,2,&d,&blocked));
+    sq.cmd_buffer[6].common.opcode=nvme_cmd_read;
+    sq.cmd_buffer[6].rw.length=1;
+    assert(!dispatch_direct_reads(1,6,2,&d,&blocked));
+    sq.cmd_buffer[6].rw.length=0;
+    assert(dispatch_direct_reads(1,6,2,&d,&blocked)==2);
+    assert(q->tail==4 && sq.sq_head==0 && !blocked);
+    assert(!dispatch_direct_reads(1,0,1,&d,&blocked));
+}
+"""
+        self.run_c_check(stubs + source_function('src/dispatcher.c', 'dispatch_direct_reads') + exercise)
+
+    @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
     def test_backpressure_resumes_at_next_sq(self):
         stubs = r"""
 #include <stdbool.h>

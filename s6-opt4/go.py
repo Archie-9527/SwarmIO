@@ -36,7 +36,8 @@ execution = ('event_parallel_channels', 'event_pool_backpressure', 'event_measur
              'generation_fast_poll', 'pcie_cross_ready_batch',
              'enable_owner_lookup_flush', 'enable_direct_channel_dispatch',
              'enable_dedicated_nand_workers', 'nand_workers',
-             'enable_dedicated_coordinator')
+             'enable_dedicated_coordinator', 'direct_batch_size',
+             'coordinator_max_wait_ns', 'coordinator_batch_limit', 'event_active_poll')
 profiles = dict(variants())
 profiles['stage1'] = dict(profiles['legacy'], mapping_mode='arithmetic')
 PLAN_PROFILES = (
@@ -112,6 +113,13 @@ def apply_topology(values, args, for_plan=False):
         if early['enable_dedicated_coordinator'] != '1':
             values['coordinator_cpu'] = '-1'
 
+    direct = values['enable_direct_channel_dispatch'] == '1'
+    dedicated = (values['enable_dedicated_nand_workers'] == '1' or
+                 values['enable_dedicated_coordinator'] == '1')
+    values.update(direct_batch_size=str(args.direct_batch_size if direct else 1),
+                  coordinator_batch_limit=str(args.coordinator_batch_limit),
+                  coordinator_max_wait_ns=str(args.coordinator_max_wait_ns),
+                  event_active_poll=str(args.event_active_poll if dedicated else 0))
     online = online_cpus()
     old_cpus = parse_cpus(values['cpus'])
     require(old_cpus and old_cpus <= online, '旧 cpus 列表必须全部在线且非空')
@@ -227,7 +235,9 @@ def plan(args):
                   f"{cfg['nand_worker_cpus'] or '-'}/{cfg['coordinator_cpu']} "
                   f"owner_flush={cfg['enable_owner_lookup_flush']} "
                   f"direct={cfg['enable_direct_channel_dispatch']} "
-                  f"workers_req={cfg['event_workers']}")
+                  f"workers_req={cfg['event_workers']} batch={cfg['direct_batch_size']} "
+                  f"limit={cfg['coordinator_batch_limit']} wait_ns={cfg['coordinator_max_wait_ns']} "
+                  f"active_poll={cfg['event_active_poll']}")
             if not args.verbose:
                 continue
             total_wq = int(cfg['dsa_num_grps_per_dev']) * sum(
@@ -255,12 +265,13 @@ def test_snapshot():
     print(f'在临时目录测试 {commit[:7]} 的源码和配置，保留本地实验配置。', flush=True)
     with tempfile.TemporaryDirectory(prefix='s6-opt-tests-') as tmp:
         archive = subprocess.check_output(
-            ['git', 'archive', '--format=tar', commit, 'tests', 'src', 'scripts',
+            ['git', 'archive', '--format=tar', commit, 'tests', 'src', 'scripts', 'nvmev', 'dsa', 'script/baseline',
              'configs', 's6-opt4', 's6_bam_readftl.py'], cwd=root)
         subprocess.run(['tar', '-xf', '-', '-C', tmp], input=archive, check=True)
         require((Path(tmp)/'tests/test_read_ftl.py').is_file(), '缺少 Read-FTL 测试文件')
-        subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests',
-                        '-p', 'test_read_ftl.py', '-v'], cwd=tmp, check=True)
+        for suite in ('test_read_ftl.py', 'test_stability.py'):
+            subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+                            '-p', suite, '-v'], cwd=tmp, check=True)
 
 
 def build():
@@ -394,6 +405,10 @@ def bench(args):
             n = stats['completed']
             stats['checks_per_io'] = round(sum(stats[k] for k in
                 ('issue_checks', 'ready_checks', 'gap_checks')) / n, 3)
+            if stats.get('direct_commits'):
+                stats['reads_per_commit'] = round(stats['direct_requests'] / stats['direct_commits'], 2)
+            if stats.get('local_windows'):
+                stats['reads_per_window'] = round(n / stats['local_windows'], 2)
             stats['late_percent'] = round(100 * stats['late_admissions'] / n, 3)
             if stats['advance_ns']:
                 stats['advance_ns_per_io'] = round(stats['advance_ns'] / n, 2)
@@ -408,6 +423,8 @@ def bench(args):
                'assisted_runs','checks_per_io','late_percent','advance_ns_per_io',
                'local_windows','coordinator_polls',
                'coordinator_batch_waits','coordinator_batch_items','window_io_completed',
+               'coordinator_pressure_opens','coordinator_timeout_opens','coordinator_hold_ns',
+               'reads_per_commit','reads_per_window','direct_lock_wait_ns','direct_hold_ns',
                'window_io_max','direct_commits','direct_entries',
                'direct_queue_full','direct_pending_fragments',
                'direct_peak_queue','local_worker_polls') if k in stats})
@@ -421,6 +438,10 @@ def main():
         p = sub.add_parser(action)
         if action in ('plan', 'load'):
             add_topology_args(p)
+            p.add_argument('--direct-batch-size', type=int, default=32, help='512 B 直投每批 1..32')
+            p.add_argument('--coordinator-batch-limit', type=int, default=768)
+            p.add_argument('--coordinator-max-wait-ns', type=int, default=100000)
+            p.add_argument('--event-active-poll', type=int, choices=(0, 1), default=1)
         if action=='plan':
             group = p.add_mutually_exclusive_group()
             group.add_argument('--all', action='store_true',

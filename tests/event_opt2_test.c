@@ -268,7 +268,9 @@ static void test_profile(void)
 	struct rftl_options o = staged_options();
 	struct read_ftl f;
 	struct rftl_event_stats s;
-	u64 targets[32];
+	/* Accumulate across multiple ticks on coarse monotonic clocks. */
+	enum { N = 512 };
+	u64 targets[N];
 	u32 i;
 
 	o.profile_events = true;
@@ -278,12 +280,12 @@ static void test_profile(void)
 	o.pcie_batch = true;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
 	assert(!rftl_event_init(&f, &o, 0, 0));
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < N; i++)
 		assert(rftl_submit(&f, i % 4, i, 512, (u64)(i / 8) * 750,
 				   &targets[i]));
 	rftl_advance(&f, 100000000ULL);
 	rftl_event_snapshot(&f, &s);
-	assert(s.submitted == 32 && s.completed == 32);
+	assert(s.submitted == N && s.completed == N);
 	assert(s.profile_admit_calls > 0 && s.profile_heap_push_calls > 0);
 	assert(s.profile_heap_pop_calls > 0);
 	assert(s.profile_transition_calls == s.events);
@@ -1036,9 +1038,36 @@ static void *direct_producer(void *arg)
 	return NULL;
 }
 
+static void *batch_producer(void *arg)
+{
+	struct producer_ctx *p = arg;
+	struct rftl_direct_read reads[RFTL_DIRECT_BATCH_MAX];
+	u32 i = 0, k;
+
+	while (!atomic_load_explicit(&p->go, memory_order_acquire))
+		sched_yield();
+	while (i < PROD_N) {
+		u32 n = PROD_N - i;
+
+		if (n > RFTL_DIRECT_BATCH_MAX)
+			n = RFTL_DIRECT_BATCH_MAX;
+		for (k = 0; k < n; k++) {
+			p->targets[i + k] = 100 + i;
+			reads[k] = (struct rftl_direct_read){
+				.slba = (i + k) % 8, .target = &p->targets[i + k],
+			};
+		}
+		k = rftl_submit_direct_batch(p->f, p->id, reads, n);
+		if (!k)
+			sched_yield();
+		i += k;
+	}
+	return NULL;
+}
+
 /* Four real producer threads submit simultaneously through independent SPSC
  * Dispatcher queues while four owners advance overlapping windows. */
-static void test_direct_four_producers(void)
+static void test_direct_four_producers(bool batched)
 {
 	struct rftl_geometry g = geometry(8);
 	struct rftl_options o = local_staged_options();
@@ -1061,6 +1090,7 @@ static void test_direct_four_producers(void)
 	o.owner_lookup_flush = true;
 	o.direct_channel_dispatch = true;
 	o.dispatcher_count = 4;
+	o.direct_batch_size = RFTL_DIRECT_BATCH_MAX;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
 	assert(!rftl_event_init(&f, &o, 0, 0));
 	for (i = 0; i < 4; i++) {
@@ -1072,7 +1102,7 @@ static void test_direct_four_producers(void)
 	for (i = 0; i < 4; i++) {
 		pc[i] = (struct producer_ctx){ .f = &f, .id = i };
 		atomic_init(&pc[i].go, 0);
-		assert(!pthread_create(&prod[i], NULL, direct_producer,
+		assert(!pthread_create(&prod[i], NULL, batched ? batch_producer : direct_producer,
 				       &pc[i]));
 	}
 	for (i = 0; i < 4; i++)
@@ -1087,7 +1117,10 @@ static void test_direct_four_producers(void)
 	rftl_event_snapshot(&f, &s);
 	assert(s.submitted == 4 * PROD_N && s.completed == 4 * PROD_N);
 	assert(f.host_reads == 4 * PROD_N && !s.pending && !s.active);
-	assert(s.direct_commits == 4 * PROD_N);
+	if (batched)
+		assert(s.direct_commits < 4 * PROD_N && s.direct_requests == 4 * PROD_N);
+	else
+		assert(s.direct_commits == 4 * PROD_N);
 	assert(s.direct_entries == s.direct_owner_entries);
 	assert(!s.direct_pending_fragments);
 	assert(s.direct_peak_queue > 0);
@@ -1404,6 +1437,127 @@ static void test_dedicated_roles(void)
 	}
 }
 
+/* Same arrivals and cuts, including old future LOOKUPs and ties across
+ * Dispatchers. Each full window exhausts the pool and wraps the lanes. */
+static void test_batch_prefix_parity(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options(), ref;
+	struct read_ftl f, ctrl;
+	struct rftl_direct_read batch[32];
+	u32 i, k;
+
+	o.event_pool_entries = 256;
+	o.owner_lookup_flush = o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	o.direct_batch_size = 32;
+	o.profile_events = o.local_accounting = o.bulk_reclaim = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	ref = o;
+	ref.direct_channel_dispatch = false;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	assert(!rftl_init(&ctrl, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&ctrl, &ref, 0, 0));
+	for (i = 0; i < MT_N; i += 32) {
+		u32 d = i / 32 % 4;
+		u64 t = (i / 256 + 1ULL) * 10000000;
+
+		for (k = 0; k < 32; k++) {
+			u64 lba = ((i + k) * 37) % 4096;
+			u64 arrival = t + (k % 3 ? 0 : 5000);
+
+			res[1].targets[i + k] = arrival;
+			batch[k] = (struct rftl_direct_read){ lba, &res[1].targets[i + k] };
+			assert(rftl_submit(&ctrl, d, lba, 512, arrival, &res[0].targets[i + k]));
+		}
+		assert(rftl_submit_direct_batch(&f, d, batch, 32) == 32);
+		if (i % 256 == 96) {
+			rftl_advance(&f, t + 1000);
+			rftl_advance(&ctrl, t + 1000);
+		}
+		if (i % 256 == 224) {
+			assert(rftl_backpressured(&f));
+			rftl_advance(&f, t + 9000000);
+			rftl_advance(&ctrl, t + 9000000);
+			assert(!rftl_backpressured(&f));
+		}
+	}
+	copy_result(&ctrl, &res[0]);
+	copy_result(&f, &res[1]);
+	assert_drained(&f, &res[1], MT_N);
+	compare_core(&res[0], &res[1], g.num_channels, 0, MT_N);
+	assert(res[1].s.direct_commits == MT_N / 32);
+	assert(res[1].s.direct_lock_calls == MT_N / 32);
+	assert(res[1].s.direct_owner_entries == MT_N);
+	assert(res[1].s.reclaim_jobs == MT_N);
+	rftl_destroy(&ctrl);
+	rftl_destroy(&f);
+}
+
+/* Control the coordinator clock exactly. A full lane forces immediate
+ * progress and unrelated lanes remain usable. A trickle must not reset
+ * the deadline for the oldest pending request. */
+static void test_coordinator_progress(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	struct rftl_direct_read batch[32];
+	u64 targets[72];
+	atomic_ullong clock = 0;
+	struct mt_ctx ctx[8];
+	pthread_t threads[8];
+	u32 i, k;
+
+	o.owner_lookup_flush = o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	o.direct_batch_size = 32;
+	o.worker_count = o.nand_workers = 8;
+	o.dedicated_nand_workers = o.dedicated_coordinator = true;
+	o.generation_fast_poll = o.event_active_poll = true;
+	o.coordinator_max_wait_ns = 100000;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 8; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 8, .clock = &clock };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&threads[i], NULL, nand_poll_worker, &ctx[i]));
+	}
+	for (i = 0; i < 64; i += 32) {
+		for (k = 0; k < 32; k++) {
+			targets[i+k] = 100;
+			batch[k] = (struct rftl_direct_read){ 0, &targets[i+k] };
+		}
+		assert(rftl_submit_direct_batch(&f, 0, batch, 32) == (i ? 31 : 32));
+	}
+	assert(targets[63] == 100 && !rftl_backpressured(&f));
+	assert(rftl_submit(&f, 1, 32, 512, 100, &targets[64]));
+	assert(rftl_role_busy(&f));
+	rftl_coordinator_poll(&f, 10000000);
+	rftl_event_snapshot(&f, &s);
+	assert(s.coordinator_pressure_opens == 1 && s.completed == 64);
+	assert(!rftl_role_busy(&f));
+	assert(rftl_submit(&f, 0, 0, 512, 100, &targets[63]));
+	rftl_coordinator_poll(&f, 20000000);
+	assert(rftl_submit(&f, 0, 1, 512, 101, &targets[65]));
+	rftl_coordinator_poll(&f, 20099999);
+	assert(!targets[63] && !targets[65]);
+	rftl_coordinator_poll(&f, 20100000);
+	rftl_event_snapshot(&f, &s);
+	assert(s.completed == 66 && targets[63] && targets[65]);
+	assert(s.coordinator_timeout_opens == 1 && s.coordinator_hold_ns == 100000);
+	assert(s.direct_queue_full == 1 && !s.direct_pending_fragments);
+	assert(s.direct_requests == s.direct_owner_entries && !s.heap_overflow);
+	for (i = 0; i < 8; i++) {
+		atomic_store(&ctx[i].stop, 1);
+		pthread_join(threads[i], NULL);
+	}
+	rftl_destroy(&f);
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -1425,12 +1579,15 @@ int main(void)
 	test_poll_accounting();
 	test_owner_lookup_flush();
 	test_direct_dispatch_parity();
-	test_direct_four_producers();
+	test_direct_four_producers(false);
+	test_direct_four_producers(true);
 	test_direct_queue_backpressure();
 	test_direct_reset_drain();
 	test_direct_quiesce_drain();
 	test_direct_validation();
 	test_dedicated_roles();
+	test_batch_prefix_parity();
+	test_coordinator_progress();
 	puts("event opt2: checks passed");
 	return 0;
 }

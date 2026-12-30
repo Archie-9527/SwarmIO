@@ -110,6 +110,7 @@ parse_config() {
                 enable_pcie_batch|event_pcie_batch_size|event_profile|\
                 completion_mode|bulk_reclaim|lookup_ordered_append|\
                 local_accounting|generation_fast_poll|pcie_cross_ready_batch|\
+                direct_batch_size|coordinator_batch_limit|coordinator_max_wait_ns|event_active_poll|\
                 enable_owner_lookup_flush|\
                 enable_direct_channel_dispatch|\
                 enable_dedicated_nand_workers|nand_workers|\

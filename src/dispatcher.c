@@ -1167,6 +1167,65 @@ void swarmio_prefetch_sq(int qid, struct swarmio_dispatcher *dispatcher)
 }
 #endif
 
+#if defined(CONFIG_SWARMIO_DISP_COALESCE_SQE) && \
+	defined(CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE) && \
+	!defined(CONFIG_SWARMIO_DISP_ALLOC_WORKER_RR) && !defined(CONFIG_SWARMIO_PROFILE_REQ)
+#define SWARMIO_DIRECT_BATCH
+/* The SQ has already been validated and the worker is fixed for this SQ.
+ * Reserve unpublished slots up to the acquired head. Only publish the
+ * accepted prefix. An error, FLUSH or wider read goes through the scalar
+ * path at the same SQ position so barrier ordering is preserved. */
+static int dispatch_direct_reads(int sqid, int first, int available,
+				 struct swarmio_dispatcher *dispatcher, bool *blocked)
+{
+	struct read_ftl *ftl = vdev->ns[0].ftl;
+	struct nvme_submission_queue *sq = vdev->sqes[sqid];
+	struct swarmio_worker *worker;
+	struct swarmio_worker_local_queue *q;
+	struct rftl_direct_read reads[RFTL_DIRECT_BATCH_MAX];
+	u32 n, accepted, head, tail, limit = rftl_direct_batch_size(ftl);
+
+	if (limit <= 1 || !sq->statuses)
+		return 0;
+	worker = dispatcher->workers[__get_worker(sqid, dispatcher)];
+	if (unlikely(!worker))
+		return 0;
+	q = &worker->local_queue;
+	head = smp_load_acquire(&q->head);
+	tail = q->tail;
+	for (n = 0; n < limit && n < available; n++) {
+		const struct nvme_command *cmd = sq->cmd_buffer + first + n;
+		struct swarmio_io_work *w = q->works + tail;
+		u32 next = tail + 1 == q->size ? 0 : tail + 1;
+
+		if (next == head || sq->statuses[first + n] ||
+		    cmd->common.opcode != nvme_cmd_read || cmd->rw.length)
+			break;
+		w->cmd = *cmd;
+		w->cqe.sq_id = sqid;
+		w->cqe.command_id = cmd->rw.command_id;
+		w->cqe.status = 0;
+		w->cqid = sq->cqid;
+		w->is_internal = w->is_issued = w->is_copied = w->is_completed = false;
+		w->nsecs_target = sq->nsecs_targets[first + n];
+		reads[n].slba = le64_to_cpu(cmd->rw.slba);
+		reads[n].target = &w->nsecs_target;
+		tail = next;
+	}
+	if (!n)
+		return 0;
+	accepted = rftl_submit_direct_batch(ftl, dispatcher->id, reads, n);
+	*blocked = accepted < n;
+	if (accepted) {
+		u32 end = q->tail + accepted;
+
+		sq->sq_head = (first + accepted) % sq->queue_size;
+		smp_store_release(&q->tail, end >= q->size ? end - q->size : end);
+	}
+	return accepted;
+}
+#endif
+
 /**
  * @brief 取回目标 SQ 的新命令，计算时序并逐条入 worker 环。
  * @param sqid 提交队列编号。
@@ -1294,15 +1353,30 @@ int swarmio_dispatch_sq(int sqid, int new_db, int old_db,
 			rftl_batch_lock(vdev->ns[0].ftl);
 	}
 #endif
-	for (seq = 0; seq < num_proc; seq++) {
+	for (seq = 0; seq < num_proc;) {
 		size_t io_size;
-		if (rftl_backpressured(vdev->ns[0].ftl) ||
-		    !__dispatch_sq_entry(sqid, sq_entry, &io_size, dispatcher))
-			break;
 
-		if (++sq_entry == sq->queue_size) {
-			sq_entry = 0;
+		if (rftl_backpressured(vdev->ns[0].ftl))
+			break;
+#ifdef SWARMIO_DIRECT_BATCH
+		if (vdev->ns[0].ftl && rftl_event_direct_dispatch(vdev->ns[0].ftl)) {
+			bool blocked = false;
+			int n = dispatch_direct_reads(sqid, sq_entry, num_proc - seq,
+						      dispatcher, &blocked);
+
+			seq += n;
+			sq_entry += n;
+			if (blocked)
+				break;
+			if (n)
+				continue;
 		}
+#endif
+		if (!__dispatch_sq_entry(sqid, sq_entry, &io_size, dispatcher))
+			break;
+		seq++;
+		if (++sq_entry == sq->queue_size)
+			sq_entry = 0;
 	}
 
 #ifdef CONFIG_SWARMIO_AGGREGATED_TIMING_UPDATE

@@ -154,13 +154,15 @@ struct rftl_direct_desc {
 	struct event_job *job;
 	struct event_host *host;
 	u64 lpn, key, mask, arrival, seq;
-	u32 lun, plane, subpage, frag_ord, dispatcher, epoch;
+	u32 lun, plane, subpage, dispatcher, epoch;
 	bool fast, account;
 };
 
 struct rftl_direct_queue {
 	struct rftl_direct_desc *entries;
-	u32 capacity, head, tail;
+	u32 capacity, head, tail, cut;
+	/* Adjacent channels have different consumers. */
+	char padding[40];
 };
 
 struct rftl_engine {
@@ -210,7 +212,8 @@ struct rftl_engine {
 	struct rftl_direct_desc *direct_entries;
 	u32 direct_queues, direct_capacity;
 	u64 direct_seq, direct_watermark;
-	u64 window_commit_cut, window_base_time;
+	u64 window_base_time;
+	bool direct_blocked;
 	u64 window_completed_base;
 	u32 incoming_count;
 	u32 coordinator_batch_pending;
@@ -348,7 +351,7 @@ void rftl_event_reset(struct read_ftl *f)
 	e->window_time = 0;
 	e->direct_seq = 0;
 	e->direct_watermark = 0;
-	e->window_commit_cut = 0;
+	e->direct_blocked = false;
 	e->window_base_time = 0;
 	e->window_completed_base = 0;
 	e->incoming_count = 0;
@@ -509,6 +512,9 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 		return -EINVAL;
 	if (o->owner_lookup_flush &&
 	    (!o->channel_local || !o->event_batch || !o->event_driven))
+		return -EINVAL;
+	if (!o->direct_batch_size || o->direct_batch_size > RFTL_DIRECT_BATCH_MAX ||
+	    !o->coordinator_batch_limit || o->coordinator_batch_limit > 65536)
 		return -EINVAL;
 	if (o->direct_channel_dispatch &&
 	    (!o->channel_local || !o->event_batch || !o->owner_lookup_flush ||
@@ -703,6 +709,11 @@ void rftl_event_snapshot(struct read_ftl *f, struct rftl_event_stats *out)
 			struct rftl_event_stats *ls = e->local_stats + i;
 
 			spin_lock(&f->channels[i].lock);
+			out->direct_owner_entries += ls->direct_owner_entries;
+			out->late_admissions += ls->late_admissions;
+			out->admission_delay_ns += ls->admission_delay_ns;
+			if (ls->max_admission_delay_ns > out->max_admission_delay_ns)
+				out->max_admission_delay_ns = ls->max_admission_delay_ns;
 			out->events += ls->events;
 			out->pending += ls->pending;
 			out->peak_pending += ls->peak_pending;
@@ -1797,9 +1808,14 @@ static u32 direct_queue_used(const struct rftl_direct_queue *q)
 	return (q->tail + q->capacity - head) % q->capacity;
 }
 
+struct direct_ppa {
+	u64 key;
+	u32 channel, lun, plane, subpage;
+};
+
 struct rftl_direct_plan {
-	struct rftl_ppa ppas[RFTL_DIRECT_QUEUE_ENTRIES - 1];
-	u32 counts[RFTL_MAX_CHANNELS];
+	struct direct_ppa ppas[RFTL_DIRECT_QUEUE_ENTRIES - 1];
+	unsigned char counts[RFTL_MAX_CHANNELS];
 	u32 needed;
 	bool fast;
 };
@@ -1814,12 +1830,13 @@ static bool direct_prepare(struct read_ftl *f, u64 slba, u32 bytes,
 	u32 needed, i;
 	u64 lpn = slba / width;
 
-	memset(plan, 0, sizeof(*plan));
 	if (rftl_validate(f, slba, bytes) != RFTL_OK)
 		return false;
 	needed = (slba % width + bytes / RFTL_SECTOR + width - 1) / width;
 	if (needed > RFTL_DIRECT_QUEUE_ENTRIES - 1)
 		return false;
+	if (needed > 1)
+		memset(plan->counts, 0, f->g.num_channels);
 	plan->needed = needed;
 	plan->fast = f->engine->o.single_page_fastpath && bytes == 512 &&
 		     needed == 1 && !f->engine->o.enable_dram_cache &&
@@ -1828,8 +1845,9 @@ static bool direct_prepare(struct read_ftl *f, u64 slba, u32 bytes,
 		struct rftl_ppa a = rftl_lookup(f, lpn++);
 		u32 count = left < width - offset ? left : width - offset;
 
-		plan->ppas[i] = a;
-		plan->counts[a.channel]++;
+		plan->ppas[i] = (struct direct_ppa){ a.key, a.channel, a.lun, a.plane, a.subpage };
+		if (needed > 1)
+			plan->counts[a.channel]++;
 		left -= count;
 		offset = 0;
 		if (!left)
@@ -1838,18 +1856,16 @@ static bool direct_prepare(struct read_ftl *f, u64 slba, u32 bytes,
 	return i + 1 == needed;
 }
 
-/* Called with admission_lock held. PPA and fragment masks are already in
- * plan; only credits, host/job reservation and queue publication remain. */
+/* Called under admission_lock. A single fragment needs only its own lane. */
 static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 				 u32 bytes, u64 arrival, u64 *target,
-				 const struct rftl_direct_plan *plan)
+				 const struct direct_ppa *ppas, u32 needed,
+				 const unsigned char *counts, bool fast)
 {
 	struct rftl_engine *e = f->engine;
-	u32 needed = plan->needed;
 	u32 width = f->g.logical_page_bytes / RFTL_SECTOR;
 	u32 offset = slba % width, left = bytes / RFTL_SECTOR;
-	u32 i, frag = 0;
-	u64 seq;
+	u32 i;
 	struct event_host *h;
 	struct event_job *reserved = NULL;
 
@@ -1867,17 +1883,20 @@ static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 		e->stats.retries++;
 		return false;
 	}
-	for (i = 0; i < e->channels; i++) {
+	for (i = 0; i < (needed == 1 ? 1 : e->channels); i++) {
 		struct rftl_direct_queue *q;
+		u32 n = needed == 1 ? 1 : counts[i];
 
-		if (!plan->counts[i])
+		if (!n)
 			continue;
-		q = direct_queue(e, dispatcher, i);
-		if (plan->counts[i] > q->capacity - 1 - direct_queue_used(q)) {
+		q = direct_queue(e, dispatcher, needed == 1 ? ppas->channel : i);
+		if (n > q->capacity - 1 - direct_queue_used(q)) {
 			e->stats.retries++;
 			e->stats.direct_retries++;
 			e->stats.direct_queue_full++;
-			pause_admission(e, needed);
+			/* Only this SQ prefix is blocked. Let unrelated SQs run
+			 * and tell the coordinator to consume the full lane now. */
+			WRITE_ONCE(e->direct_blocked, true);
 			return false;
 		}
 	}
@@ -1914,21 +1933,10 @@ static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 	e->credits -= needed;
 	e->stats.submitted++;
 	e->stats.ppa_lookups += needed;
-	if (plan->fast)
+	if (fast)
 		e->stats.fastpath_reads++;
-	seq = ++e->direct_seq;
-	e->stats.direct_commits++;
-	e->stats.direct_requests++;
-	e->stats.direct_entries += needed;
-	{
-		u64 pending = __atomic_add_fetch(&e->stats.direct_pending_fragments,
-						 needed, __ATOMIC_RELAXED);
-
-		if (pending > e->stats.direct_peak_queue)
-			e->stats.direct_peak_queue = pending;
-	}
 	for (i = 0; i < needed; i++) {
-		struct rftl_ppa a = plan->ppas[i];
+		struct direct_ppa a = ppas[i];
 		struct rftl_direct_queue *q =
 			direct_queue(e, dispatcher, a.channel);
 		struct event_job *j = reserved;
@@ -1945,13 +1953,13 @@ static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 				.job = j, .host = h, .lpn = slba / width + i,
 				.key = a.key,
 				.mask = (~0ULL >> (64 - count)) << offset,
-				.arrival = arrival, .seq = seq,
+				.arrival = arrival, .seq = ++e->direct_seq,
 				.dispatcher = dispatcher, .epoch = e->epoch,
 				.lun = a.lun, .plane = a.plane,
-				.subpage = a.subpage, .frag_ord = frag++,
-				.fast = plan->fast, .account = i == 0,
+				.subpage = a.subpage,
+				.fast = fast, .account = i == 0,
 			};
-			smp_store_release(&q->tail, next);
+			q->tail = next; /* published by the locked window cut */
 		}
 		left -= count;
 		offset = 0;
@@ -1961,49 +1969,113 @@ static bool direct_commit_locked(struct read_ftl *f, u32 dispatcher, u64 slba,
 	return true;
 }
 
+/* Count once per committed prefix. Owners subtract once per Channel. */
+static void direct_publish_locked(struct rftl_engine *e, u32 hosts, u32 fragments)
+{
+	u64 pending;
+
+	if (!hosts)
+		return;
+	e->stats.direct_commits++;
+	e->stats.direct_requests += hosts;
+	e->stats.direct_entries += fragments;
+	pending = __atomic_add_fetch(&e->stats.direct_pending_fragments, fragments,
+				     __ATOMIC_RELAXED);
+	if (pending > e->stats.direct_peak_queue)
+		e->stats.direct_peak_queue = pending;
+}
+
+static u64 direct_lock(struct rftl_engine *e, u64 start, u32 attempts)
+{
+	u64 prepared = profile_start(e), locked;
+
+	spin_lock(&e->admission_lock);
+	locked = profile_start(e);
+	if (unlikely(e->o.profile_events)) {
+		e->stats.direct_prepare_calls += attempts;
+		e->stats.direct_prepare_ns += prepared - start;
+		e->stats.direct_lock_calls++;
+		e->stats.direct_lock_wait_ns += locked - prepared;
+	}
+	return locked;
+}
+
+static void direct_unlock(struct rftl_engine *e, u64 locked)
+{
+	if (unlikely(e->o.profile_events))
+		e->stats.direct_hold_ns += ktime_get_ns() - locked;
+	spin_unlock(&e->admission_lock);
+}
+
+u32 rftl_direct_batch_size(const struct read_ftl *f)
+{
+	return rftl_event_direct_dispatch(f) && f->engine->o.single_page_fastpath ?
+		f->engine->o.direct_batch_size : 1;
+}
+
+/* Fixed-size 512 B reads only. Resolve immutable mapping in parallel before
+ * the lock. A window cannot split this prefix or see a rejected suffix. */
+u32 rftl_submit_direct_batch(struct read_ftl *f, u32 dispatcher,
+			     const struct rftl_direct_read *reads, u32 count)
+{
+	struct direct_ppa ppas[RFTL_DIRECT_BATCH_MAX];
+	struct rftl_engine *e = f->engine;
+	u32 i, n, width = f->g.logical_page_bytes / RFTL_SECTOR;
+	u64 start, locked;
+
+	if (!count || count > rftl_direct_batch_size(f) ||
+	    !rftl_event_direct_dispatch(f) || !e->o.single_page_fastpath)
+		return 0;
+	start = profile_start(e);
+	for (n = 0; n < count; n++) {
+		struct rftl_ppa a;
+
+		if (unlikely(rftl_validate(f, reads[n].slba, RFTL_SECTOR) != RFTL_OK))
+			break;
+		a = rftl_lookup(f, reads[n].slba / width);
+		ppas[n] = (struct direct_ppa){ a.key, a.channel, a.lun, a.plane, a.subpage };
+	}
+	if (!n)
+		return 0;
+	locked = direct_lock(e, start, n);
+	for (i = 0; i < n; i++) {
+		if (!direct_commit_locked(f, dispatcher, reads[i].slba, RFTL_SECTOR,
+					  *reads[i].target, reads[i].target,
+					  &ppas[i], 1, NULL, true))
+			break;
+	}
+	direct_publish_locked(e, i, i);
+	direct_unlock(e, locked);
+	return i;
+}
+
+static bool direct_submit_plan(struct read_ftl *f, u32 dispatcher, u64 slba,
+			       u32 bytes, u64 arrival, u64 *target,
+			       const struct rftl_direct_plan *plan)
+{
+	if (!direct_commit_locked(f, dispatcher, slba, bytes, arrival, target,
+				  plan->ppas, plan->needed, plan->counts, plan->fast))
+		return false;
+	direct_publish_locked(f->engine, 1, plan->needed);
+	return true;
+}
+
 bool rftl_submit_direct(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes,
 			u64 arrival, u64 *target)
 {
 	struct rftl_engine *e = f ? f->engine : NULL;
 	struct rftl_direct_plan plan;
-	u64 start = 0, prepared = 0, locked = 0;
+	u64 start, locked;
 	bool ok;
 
 	if (!e || !e->o.channel_local || !e->o.direct_channel_dispatch)
 		return rftl_submit(f, dispatcher, slba, bytes, arrival, target);
-	if (e->o.profile_events)
-		start = ktime_get_ns();
-	if (!direct_prepare(f, slba, bytes, &plan)) {
-		if (e->o.profile_events) {
-			__atomic_add_fetch(&e->stats.direct_prepare_calls, 1,
-					   __ATOMIC_RELAXED);
-			__atomic_add_fetch(&e->stats.direct_prepare_ns,
-					   ktime_get_ns() - start,
-					   __ATOMIC_RELAXED);
-		}
+	start = profile_start(e);
+	if (!direct_prepare(f, slba, bytes, &plan))
 		return false;
-	}
-	if (e->o.profile_events) {
-		prepared = ktime_get_ns();
-		__atomic_add_fetch(&e->stats.direct_prepare_calls, 1,
-				   __ATOMIC_RELAXED);
-		__atomic_add_fetch(&e->stats.direct_prepare_ns, prepared - start,
-				   __ATOMIC_RELAXED);
-	}
-	spin_lock(&e->admission_lock);
-	if (e->o.profile_events) {
-		locked = ktime_get_ns();
-		__atomic_add_fetch(&e->stats.direct_lock_calls, 1,
-				   __ATOMIC_RELAXED);
-		__atomic_add_fetch(&e->stats.direct_lock_wait_ns,
-				   locked - prepared, __ATOMIC_RELAXED);
-	}
-	ok = direct_commit_locked(f, dispatcher, slba, bytes, arrival, target,
-				  &plan);
-	if (e->o.profile_events)
-		__atomic_add_fetch(&e->stats.direct_hold_ns,
-				   ktime_get_ns() - locked, __ATOMIC_RELAXED);
-	spin_unlock(&e->admission_lock);
+	locked = direct_lock(e, start, 1);
+	ok = direct_submit_plan(f, dispatcher, slba, bytes, arrival, target, &plan);
+	direct_unlock(e, locked);
 	return ok;
 }
 
@@ -2024,8 +2096,8 @@ bool rftl_submit_locked(struct read_ftl *f, u32 dispatcher, u64 slba, u32 bytes,
 
 		if (!direct_prepare(f, slba, bytes, &plan))
 			return false;
-		return direct_commit_locked(f, dispatcher, slba, bytes, arrival,
-					    target, &plan);
+		return direct_submit_plan(f, dispatcher, slba, bytes, arrival,
+					  target, &plan);
 	}
 	if (rftl_validate(f, slba, bytes) != RFTL_OK)
 		return false;
@@ -2141,8 +2213,43 @@ static struct event_job *lookup_sort(struct event_job *head,
 	return lookup_merge(left, right, NULL, s);
 }
 
+/* Lane drains often produce a handful of monotone runs even when the
+ * concatenation isn't sorted. Merge equal-sized groups of runs, keeping
+ * the maximum stack bounded by log2(event_pool_entries) + 1. */
+static struct event_job *lookup_sort_runs(struct event_job *head,
+					  struct rftl_event_stats *s)
+{
+	struct event_job *runs[17] = { NULL }; /* at most 65536 fragments */
+	struct event_job *result = NULL;
+	u32 i, levels = 0;
+
+	while (head) {
+		struct event_job *run = head, *tail = head;
+
+		while (tail->next) {
+			s->lookup_sort_comparisons++;
+			if (lookup_before(tail->next, tail))
+				break;
+			tail = tail->next;
+		}
+		head = tail->next;
+		tail->next = NULL;
+		for (i = 0; runs[i]; i++) {
+			run = lookup_merge(runs[i], run, NULL, s);
+			runs[i] = NULL;
+		}
+		runs[i] = run;
+		if (levels <= i)
+			levels = i + 1;
+	}
+	for (i = 0; i < levels; i++)
+		if (runs[i])
+			result = lookup_merge(runs[i], result, NULL, s);
+	return result;
+}
+
 static void schedule_lookup(struct rftl_engine *e, struct event_clock *c, struct event_job *j,
-			    u64 when)
+			    u64 when, u64 order)
 {
 	if (likely(!e->o.event_batch)) {
 		post(e, c, j, LOOKUP, when);
@@ -2150,7 +2257,7 @@ static void schedule_lookup(struct rftl_engine *e, struct event_clock *c, struct
 	}
 	j->step = LOOKUP;
 	j->when = when;
-	j->order = ++c->sequence;
+	j->order = e->direct ? order : ++c->sequence;
 	j->next = NULL;
 	if (c->pending_tail)
 		c->pending_tail->next = j;
@@ -2200,7 +2307,10 @@ static void flush_lookup_batch(struct rftl_engine *e, struct event_clock *c)
 		sort_then_merge = true;
 		if (e->o.lookup_ordered_append)
 			c->stats->lookup_fallback_sorts++;
-		list = lookup_sort(list, c->stats);
+		if (e->direct && e->o.lookup_ordered_append)
+			list = lookup_sort_runs(list, c->stats);
+		else
+			list = lookup_sort(list, c->stats);
 		tail = list;
 		while (tail->next)
 			tail = tail->next;
@@ -2229,23 +2339,19 @@ static void flush_lookup_batch(struct rftl_engine *e, struct event_clock *c)
 
 static bool local_direct_has_work(const struct rftl_engine *e)
 {
-	u32 i;
-
-	if (!e->direct)
-		return false;
-	for (i = 0; i < e->direct_queues; i++) {
-		struct rftl_direct_queue *q = e->direct + i;
-
-		if (smp_load_acquire(&q->head) != smp_load_acquire(&q->tail))
-			return true;
-	}
-	return false;
+	return e->direct && READ_ONCE(e->stats.direct_pending_fragments);
 }
 
-/* Dedicated C must not turn every few commits into a window. Target roughly
- * the historical window occupancy while keeping enough headroom for all
- * Dispatcher x Channel queues. Low load falls back to a bounded real-time
- * grace in rftl_coordinator_poll(). */
+bool rftl_role_busy(const struct read_ftl *f)
+{
+	const struct rftl_engine *e = f->engine;
+
+	return e->o.event_active_poll && !READ_ONCE(e->quiescing) &&
+	       (READ_ONCE(e->window_active) || READ_ONCE(e->incoming) ||
+		local_direct_has_work(e));
+}
+
+/* Keep headroom for skew between lanes. Pressure bypasses this goal. */
 static u32 local_coordinator_batch_target(const struct rftl_engine *e)
 {
 	u64 target = (u64)e->o.event_pool_entries * 3 / 8;
@@ -2259,94 +2365,76 @@ static u32 local_coordinator_batch_target(const struct rftl_engine *e)
 	}
 	if (target < 16)
 		target = 16;
+	if (target > e->o.coordinator_batch_limit)
+		target = e->o.coordinator_batch_limit;
 	return target;
 }
 
-/* Only the static owner of this Channel consumes its SPSC queues. Merge the
- * per-Dispatcher heads by commit sequence so a window has one deterministic
- * order independent of which Producer ran first on another core. */
+/* Consume each closed lane contiguously. The per-fragment sequence is
+ * unique across all Dispatchers, including equal-time multi-page reads.
+ * flush_lookup_batch performs the only merge by (when, sequence). */
 static void local_process_direct_channel(struct read_ftl *f, u32 channel)
 {
 	struct rftl_engine *e = f->engine;
 	struct event_clock *c = &e->clocks[channel];
-	u64 cut = e->window_commit_cut;
+	struct rftl_event_stats *s = c->stats;
+	u32 d, consumed = 0;
 
-	for (;;) {
-		u32 d, best_ord = ~0U;
-		u64 best_seq = ~0ULL;
-		struct rftl_direct_queue *best_q = NULL;
-		struct rftl_direct_desc dsc;
-		struct event_job *j;
-		struct event_host *h;
-		u64 when, delay;
-		u32 next;
+	for (d = 0; d < e->o.dispatcher_count; d++) {
+		struct rftl_direct_queue *q = direct_queue(e, d, channel);
+		u32 head = q->head, end = q->cut;
 
-		for (d = 0; d < e->o.dispatcher_count; d++) {
-			struct rftl_direct_queue *q =
-				direct_queue(e, d, channel);
-			u32 head = smp_load_acquire(&q->head);
-			u32 tail = smp_load_acquire(&q->tail);
-			struct rftl_direct_desc *p;
+		if (head == end)
+			continue;
+		do {
+			const struct rftl_direct_desc *x = q->entries + head;
+			struct event_job *j = x->job;
+			u64 when = x->arrival + f->g.controller_and_mapping_ns;
 
-			if (head == tail)
-				continue;
-			p = q->entries + head;
-			if (p->seq > cut)
-				continue;
-			if (!best_q || p->seq < best_seq ||
-			    (p->seq == best_seq && p->frag_ord < best_ord)) {
-				best_q = q;
-				best_seq = p->seq;
-				best_ord = p->frag_ord;
+			*j = (struct event_job){
+				.host = x->host, .lpn = x->lpn, .key = x->key,
+				.epoch = x->epoch, .batch = x->arrival,
+				.dispatcher = x->dispatcher, .mask = x->mask,
+				.channel = channel, .lun = x->lun,
+				.plane = x->plane, .fill = x->subpage,
+			};
+			if (x->fast)
+				j->ready = RFTL_JOB_FASTPAGE;
+			if (when < e->window_base_time) {
+				u64 delay = e->window_base_time - when;
+
+				if (x->account) {
+					s->late_admissions++;
+					s->admission_delay_ns += delay;
+					if (delay > s->max_admission_delay_ns)
+						s->max_admission_delay_ns = delay;
+				}
+				when = e->window_base_time;
 			}
-		}
-		if (!best_q)
-			break;
-		dsc = best_q->entries[best_q->head];
-		next = best_q->head + 1 == best_q->capacity ? 0 :
-							    best_q->head + 1;
-		smp_store_release(&best_q->head, next);
-		__atomic_sub_fetch(&e->stats.direct_pending_fragments, 1,
+			schedule_lookup(e, c, j, when, x->seq);
+			consumed++;
+			if (++head == q->capacity)
+				head = 0;
+		} while (head != end);
+		smp_store_release(&q->head, end);
+	}
+	if (consumed) {
+		s->direct_owner_entries += consumed;
+		__atomic_sub_fetch(&e->stats.direct_pending_fragments, consumed,
 				   __ATOMIC_RELAXED);
-		__atomic_add_fetch(&e->stats.direct_owner_entries, 1,
-				   __ATOMIC_RELAXED);
-		j = dsc.job;
-		h = dsc.host;
-		*(j) = (struct event_job){
-			.host = h, .lpn = dsc.lpn, .key = dsc.key,
-			.epoch = dsc.epoch, .batch = dsc.arrival,
-			.dispatcher = dsc.dispatcher, .mask = dsc.mask,
-			.channel = channel, .lun = dsc.lun,
-			.plane = dsc.plane, .fill = dsc.subpage,
-		};
-		if (dsc.fast)
-			j->ready = RFTL_JOB_FASTPAGE;
-		when = dsc.arrival + f->g.controller_and_mapping_ns;
-		if (when < e->window_base_time) {
-			delay = e->window_base_time - when;
-			if (dsc.account) {
-				__atomic_add_fetch(&e->stats.late_admissions, 1,
-						   __ATOMIC_RELAXED);
-				__atomic_add_fetch(&e->stats.admission_delay_ns,
-						   delay, __ATOMIC_RELAXED);
-				update_peak_u64(&e->stats.max_admission_delay_ns,
-						delay);
-			}
-			when = e->window_base_time;
-		}
-		schedule_lookup(e, c, j, when);
 	}
 }
 
-/* A cut is taken under the same admission lock that publishes a complete
- * Dispatcher prefix. Earlier commits belong to this window, later ones to the
- * next one. The base watermark is the previous window's stable boundary. */
+/* admission_lock protects producer tails. Window publication hands the
+ * immutable cut to the owners. Producers can fill the next window in parallel. */
 static void local_direct_snapshot(struct rftl_engine *e)
 {
-	if (!e->direct)
-		return;
+	u32 i;
+
 	spin_lock(&e->admission_lock);
-	e->window_commit_cut = e->direct_seq;
+	for (i = 0; i < e->direct_queues; i++)
+		e->direct[i].cut = e->direct[i].tail;
+	WRITE_ONCE(e->direct_blocked, false);
 	e->window_base_time = e->direct_watermark;
 	spin_unlock(&e->admission_lock);
 }
@@ -2433,7 +2521,7 @@ static void admit(struct read_ftl *f, struct event_host *h)
 				c = &e->clocks[a.channel];
 		}
 		lpn++;
-		schedule_lookup(e, c, j, t);
+		schedule_lookup(e, c, j, t, 0);
 		offset = 0;
 		left -= count;
 	}
@@ -2452,6 +2540,8 @@ static void flush_all_lookups(struct rftl_engine *e)
 	for (u32 i = 0; i < e->channels; i++)
 		flush_lookup_batch(e, &e->clocks[i]);
 }
+
+static void reclaim_local_jobs(struct rftl_engine *e);
 
 static void release_credits(struct read_ftl *f)
 {
@@ -2473,6 +2563,10 @@ static void release_credits(struct read_ftl *f)
 	if (!released && !e->returned)
 		return;
 	spin_lock(&e->admission_lock);
+	/* Direct producers need the jobs as soon as credits are returned.
+	 * Waiting for another window can strand a completely exhausted pool. */
+	if (e->direct)
+		reclaim_local_jobs(e);
 	if (e->returned) {
 		e->returned_tail->next = e->free_hosts;
 		e->free_hosts = e->returned;
@@ -2554,10 +2648,8 @@ static void reclaim_local_jobs(struct rftl_engine *e)
 {
 	u32 i;
 
-	/* Direct Dispatchers also allocate from free_jobs under admission_lock.
-	 * Serialize the global handoff; per-Channel lists remain owner-private. */
-	if (e->o.direct_channel_dispatch)
-		spin_lock(&e->admission_lock);
+	/* Direct mode holds admission_lock here. The incoming path has a
+	 * single allocator under clock_lock. */
 	for (i = 0; i < e->channels; i++) {
 		struct event_job *j = e->clocks[i].free_jobs;
 		u32 count = 0;
@@ -2590,8 +2682,6 @@ static void reclaim_local_jobs(struct rftl_engine *e)
 		}
 		e->stats.reclaim_jobs += count;
 	}
-	if (e->o.direct_channel_dispatch)
-		spin_unlock(&e->admission_lock);
 }
 
 static void local_admit_locked(struct read_ftl *f)
@@ -2933,8 +3023,10 @@ static void local_advance_solo_locked(struct read_ftl *f, u64 now)
 	u64 start = e->o.measure_runtime ? ktime_get_ns() : 0;
 	u32 i;
 
-	local_admit_locked(f);
-	local_direct_snapshot(e);
+	if (e->direct)
+		local_direct_snapshot(e);
+	else
+		local_admit_locked(f);
 	e->window_completed_base = e->stats.completed;
 	for (i = 0; i < e->channels; i++)
 		local_process_channel(f, i, now);
@@ -2952,12 +3044,8 @@ static void local_advance_solo_locked(struct read_ftl *f, u64 now)
 		if (empty && now > e->calendar.time)
 			e->calendar.time = now;
 	}
-	if (e->direct) {
-		spin_lock(&e->admission_lock);
-		if (e->direct_watermark < e->calendar.time)
-			e->direct_watermark = e->calendar.time;
-		spin_unlock(&e->admission_lock);
-	}
+	if (e->direct)
+		e->direct_watermark = e->calendar.time;
 	local_finish_window(f);
 	s->local_windows++;
 	if (e->o.measure_runtime) {
@@ -3036,8 +3124,10 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 	u32 generation;
 
 	spin_lock(&e->clock_lock);
-	local_admit_locked(f);
-	local_direct_snapshot(e);
+	if (e->direct)
+		local_direct_snapshot(e);
+	else
+		local_admit_locked(f);
 	e->window_completed_base = e->stats.completed;
 	spin_lock(&e->local_lock);
 	if (READ_ONCE(e->quiescing) && !READ_ONCE(e->draining)) {
@@ -3138,12 +3228,8 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
 		if (empty && now > e->calendar.time)
 			e->calendar.time = now;
 	}
-	if (e->direct) {
-		spin_lock(&e->admission_lock);
-		if (e->direct_watermark < e->calendar.time)
-			e->direct_watermark = e->calendar.time;
-		spin_unlock(&e->admission_lock);
-	}
+	if (e->direct)
+		e->direct_watermark = e->calendar.time;
 	local_finish_window(f);
 	e->stats.local_windows++;
 	if (e->o.measure_runtime) {
@@ -3357,49 +3443,35 @@ void rftl_nand_poll_worker(struct read_ftl *f, u64 now, u32 owner, u32 owners)
 void rftl_coordinator_poll(struct read_ftl *f, u64 now)
 {
 	struct rftl_engine *e = f->engine;
-	bool direct_work, incoming, events_due, ready = false;
-	u32 pending = 0;
-	bool claim = false;
+	bool pressure, timeout = false, claim = false;
+	u32 pending;
 
 	if (!e->o.channel_local || !e->o.dedicated_coordinator)
 		return;
 	if (smp_load_acquire(&e->window_active) ||
 	    smp_load_acquire(&e->local_coordinating))
 		return;
-	incoming = READ_ONCE(e->incoming) != NULL;
-	direct_work = local_direct_has_work(e);
-	events_due = local_events_due(f, now);
-	if (events_due) {
-		ready = true;
-	} else if (incoming || direct_work) {
-		u32 target;
-
-		if (READ_ONCE(e->quiescing)) {
-			ready = true;
-		} else {
-			pending = READ_ONCE(e->stats.direct_pending_fragments) +
-				  READ_ONCE(e->incoming_count);
-			target = local_coordinator_batch_target(e);
-			if (pending >= target) {
-				ready = true;
-			} else {
-				if (pending != e->coordinator_batch_pending) {
-					e->coordinator_batch_pending = pending;
-					e->coordinator_batch_since = now;
-				}
-				if (now >= e->coordinator_batch_since &&
-				    now - e->coordinator_batch_since >= 2000000ULL)
-					ready = true;
+	pending = READ_ONCE(e->stats.direct_pending_fragments) +
+		  READ_ONCE(e->incoming_count);
+	pressure = READ_ONCE(e->paused) || READ_ONCE(e->direct_blocked);
+	if (!local_events_due(f, now)) {
+		if (!pending)
+			return;
+		if (!pressure && !READ_ONCE(e->quiescing) &&
+		    pending < local_coordinator_batch_target(e)) {
+			/* Bound wait from FIRST observation, even if the producer
+			 * trickles in one more request every few microseconds. */
+			if (!e->coordinator_batch_pending) {
+				e->coordinator_batch_pending = pending;
+				e->coordinator_batch_since = now;
 			}
+			if (now - e->coordinator_batch_since < e->o.coordinator_max_wait_ns) {
+				e->stats.coordinator_batch_waits++;
+				return;
+			}
+			timeout = true;
 		}
 	}
-	if (!ready) {
-		if (incoming || direct_work)
-			e->stats.coordinator_batch_waits++;
-		return;
-	}
-	e->coordinator_batch_pending = 0;
-	e->coordinator_batch_since = 0;
 	spin_lock(&e->local_lock);
 	if (!e->window_active && !e->local_coordinating &&
 	    (!READ_ONCE(e->quiescing) || READ_ONCE(e->draining))) {
@@ -3409,7 +3481,15 @@ void rftl_coordinator_poll(struct read_ftl *f, u64 now)
 	spin_unlock(&e->local_lock);
 	if (!claim)
 		return;
-	__atomic_add_fetch(&e->stats.coordinator_polls, 1, __ATOMIC_RELAXED);
+	if (e->coordinator_batch_pending) {
+		e->stats.coordinator_hold_ns += now - e->coordinator_batch_since;
+		e->coordinator_batch_pending = 0;
+	}
+	if (pressure)
+		e->stats.coordinator_pressure_opens++;
+	if (timeout)
+		e->stats.coordinator_timeout_opens++;
+	e->stats.coordinator_polls++;
 	e->stats.coordinator_batch_items += pending;
 	local_coordinator_window(f, now, 0, false);
 }

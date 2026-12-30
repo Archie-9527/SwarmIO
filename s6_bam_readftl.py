@@ -176,6 +176,18 @@ def counters(before, after, n, size, extra):
                                 "profile_admit_calls=",
                                 "completion_lock_calls=")):
                 totals.update({k: int(v) for k, v in fields(line).items()})
+        # Opt4 shares lines between configuration, gauges and counters.
+        # Only cumulative values belong in the before/after subtraction.
+        raw = fields(snap)
+        for k in ("direct_commits", "direct_requests", "direct_entries", "direct_owner_entries",
+                  "direct_retries", "direct_queue_full", "direct_prepare_ns", "direct_hold_ns",
+                  "direct_lock_wait_ns", "direct_prepare_calls", "direct_lock_calls",
+                  "coordinator_polls", "coordinator_batch_waits", "coordinator_batch_items",
+                  "coordinator_timeout_opens", "coordinator_pressure_opens", "coordinator_hold_ns",
+                  "lookup_direct_items", "lookup_merge_only_items", "lookup_sort_then_merge_items",
+                  "lookup_owner_flushes", "window_io_completed"):
+            if k in raw:
+                totals[k] = int(raw[k])
         return totals
 
     cfg = fields(" ".join(after.splitlines()))
@@ -191,6 +203,13 @@ def counters(before, after, n, size, extra):
     peaks = next((x for x in after.splitlines()
                   if x.startswith("peak_pending_at_boundary=")), "")
     s.update({k: int(v) for k, v in fields(peaks).items()})
+    for k in ("window_io_max", "direct_peak_queue", "direct_pending_fragments"):
+        if k in cfg:
+            s[k] = int(cfg[k])
+    if cfg.get("enable_direct_channel_dispatch") == "1":
+        require(s["direct_requests"] == s["completed"] and
+                s["direct_entries"] == s["direct_owner_entries"] and
+                not s["direct_pending_fragments"], "直投请求或片段未排空")
     requested = s.get("requested_bytes", s["channel_bytes"])
     # A warm data cache may bypass the medium completely. Whole-page fills
     # can output more than one aligned unit per host sector.

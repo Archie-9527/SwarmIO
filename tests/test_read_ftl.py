@@ -294,6 +294,10 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(values['nand_worker_cpus'], '9-16')
         self.assertEqual(values['coordinator_cpu'], '17')
         module.validate(values, 128)
+        for key, value in (('direct_batch_size', '33'), ('coordinator_batch_limit', '0'),
+                           ('event_active_poll', '2'), ('coordinator_max_wait_ns', '4294967296')):
+            with self.assertRaises(ValueError):
+                module.validate(dict(values, **{key: value}), 128)
         values.update(num_service_units='8', num_workers_per_service_unit='1',
                       dsa_num_devs='2', dsa_num_grps_per_dev='4',
                       dsa_wq_sizes='2,15', dsa_num_wqs_per_grp='2',
@@ -406,6 +410,10 @@ class LoadTests(unittest.TestCase):
                 return proc.stdout.splitlines()[-1].split()
 
             (Path(tmp) / 'configs').symlink_to(ROOT / 'configs')
+            opt4 = args('-i', 'configs/read-ftl-opt4-4d4w8n1c.conf')
+            for arg in ('direct_batch_size=32', 'coordinator_batch_limit=768',
+                        'coordinator_max_wait_ns=100000', 'event_active_poll=1'):
+                self.assertIn(arg, opt4)
             ftl = args('-i', 'configs/read-ftl.conf')
             self.assertIn('model_type=read_ftl', ftl)
             self.assertIn('mapping_mode=auto', ftl)
@@ -510,6 +518,18 @@ class StageOneCounters(unittest.TestCase):
                     f"peak_pending_at_boundary={5*n} peak_active_at_boundary={n}\n"
                     f"completion_lock_calls={7*n} completion_records_private={n}\n")
 
+        def direct(n):
+            return event_snapshot(n, n - 1) + (
+                f"enable_direct_channel_dispatch=1 direct_entries={n} direct_owner_entries={n} "
+                f"direct_requests={n} direct_commits={n} direct_pending_fragments=0 direct_peak_queue={n}\n"
+                f"coordinator_timeout_opens={n} coordinator_hold_ns={n * 40}\n")
+
+        stats, mode = counters(direct(1), direct(3), 2, 512, 0)
+        self.assertEqual((mode, stats['direct_entries'], stats['direct_peak_queue'],
+                          stats['coordinator_hold_ns']), ('delta', 2, 3, 80))
+        with self.assertRaises(ValueError):
+            counters(direct(1), direct(3).replace('direct_owner_entries=3', 'direct_owner_entries=2'),
+                     2, 512, 0)
         s, mode = counters(event_snapshot(1, 0), event_snapshot(3, 2), 2, 512, 0)
         self.assertEqual((mode, s["channel_read_amp"], s["data_hits"]), ("delta", 0, 2))
         self.assertEqual((s["timestamps"], s["profile_admit_ns"],
