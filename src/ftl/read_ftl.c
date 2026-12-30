@@ -98,6 +98,7 @@ module_param_named(local_accounting, options.local_accounting, bool, 0444);
 module_param_named(generation_fast_poll, options.generation_fast_poll, bool, 0444);
 module_param_named(pcie_cross_ready_batch, options.pcie_cross_ready_batch, bool, 0444);
 module_param_named(enable_owner_lookup_flush, options.owner_lookup_flush, bool, 0444);
+module_param_named(enable_direct_channel_dispatch, options.direct_channel_dispatch, bool, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -335,6 +336,7 @@ int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 				   cfg->cmd_buffer_size, PAGE_SIZE);
 		start = cfg->storage_start - space;
 	}
+	options.dispatcher_count = cfg->num_service_units;
 	ret = rftl_event_init(ftl, &options, start, space);
 	if (ret) {
 		SWARMIO_ERROR("invalid FTL engine/cache settings or insufficient metadata space (%d)\n", ret);
@@ -443,6 +445,17 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   o->pcie_cross_ready_batch);
 	seq_printf(out, "enable_owner_lookup_flush=%u lookup_owner_flushes=%llu\n",
 		   o->owner_lookup_flush, s.lookup_owner_flushes);
+	seq_printf(out, "enable_direct_channel_dispatch=%u direct_dispatchers=%u "
+		   "direct_queue_capacity=%u direct_queues=%u direct_commits=%llu "
+		   "direct_requests=%llu direct_entries=%llu direct_owner_entries=%llu "
+		   "direct_retries=%llu direct_queue_full=%llu direct_pending_fragments=%llu "
+		   "direct_peak_queue=%llu\n",
+		   o->direct_channel_dispatch, o->direct_channel_dispatch ? o->dispatcher_count : 0,
+		   o->direct_channel_dispatch ? RFTL_DIRECT_QUEUE_ENTRIES : 0,
+		   o->direct_channel_dispatch ? o->dispatcher_count * ftl->g.num_channels : 0,
+		   s.direct_commits, s.direct_requests, s.direct_entries,
+		   s.direct_owner_entries, s.direct_retries, s.direct_queue_full,
+		   s.direct_pending_fragments, s.direct_peak_queue);
 	if (o->channel_local) {
 		u32 ch;
 

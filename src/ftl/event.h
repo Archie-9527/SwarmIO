@@ -6,6 +6,7 @@
 
 enum rftl_replace { RFTL_LRU, RFTL_FIFO, RFTL_RANDOM_WAY };
 enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
+#define RFTL_DIRECT_QUEUE_ENTRIES 64U
 enum rftl_completion_mode {
 	RFTL_COMPLETION_SHARED_SORT,
 	RFTL_COMPLETION_PRIVATE_SORT,
@@ -22,6 +23,8 @@ struct rftl_options {
 	bool generation_fast_poll, pcie_cross_ready_batch;
 	/* Opt4: move per-Channel LOOKUP batch construction to its owner. */
 	bool owner_lookup_flush;
+	/* Opt4: dispatcher-owned SPSC queues feed static Channel owners. */
+	bool direct_channel_dispatch;
 	enum rftl_completion_mode completion_mode;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
@@ -35,6 +38,8 @@ struct rftl_options {
 	enum rftl_replace data_policy, map_policy;
 	enum rftl_fill fill;
 	u32 event_batch_size, pcie_batch_size, worker_count;
+	/* Derived from the device topology, not a module parameter. */
+	u32 dispatcher_count;
 };
 
 #define RFTL_OPTIONS_DEFAULT                 \
@@ -98,6 +103,9 @@ struct rftl_event_stats {
 	u64 heap_overflow;
 	/* Opt4 owner-side LOOKUP construction and direct dispatch accounting. */
 	u64 lookup_owner_flushes;
+	u64 direct_commits, direct_requests, direct_entries;
+	u64 direct_owner_entries, direct_retries, direct_queue_full;
+	u64 direct_pending_fragments, direct_peak_queue;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,

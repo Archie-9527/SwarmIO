@@ -111,6 +111,7 @@ parse_config() {
                 completion_mode|bulk_reclaim|lookup_ordered_append|\
                 local_accounting|generation_fast_poll|pcie_cross_ready_batch|\
                 enable_owner_lookup_flush|\
+                enable_direct_channel_dispatch|\
                 enable_dram_cache|dram_cache_capacity_mb|dram_cache_line_bytes|\
                 dram_cache_ways|dram_cache_policy|dram_cache_fill_policy|\
                 dram_cache_hit_ns|enable_dram_fill_merge|enable_l2p_cache|\

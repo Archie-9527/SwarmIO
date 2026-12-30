@@ -879,6 +879,269 @@ static void test_owner_lookup_flush(void)
 	rftl_destroy(&ctrl);
 }
 
+static void test_direct_dispatch_parity(void)
+{
+	enum { N = 768 };
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct rftl_options ctrl_o;
+	struct read_ftl f, ctrl;
+	u32 i, now = 0;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 1;
+	o.event_batch = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	ctrl_o = o;
+	ctrl_o.direct_channel_dispatch = false;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	assert(!rftl_init(&ctrl, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&ctrl, &ctrl_o, 0, 0));
+	for (i = 0; i < N; i++) {
+		u64 arrival = (u64)(N - i) * 1000ULL;
+		u64 lba = i % 3 ? (i * 7) % 65536 : 1 + (i % 128);
+		u32 bytes = !(i % 37) ? RFTL_MAX_IO :
+			    (!(i % 7) ? 8192 : (!(i % 9) ? 4096 : 512));
+
+		assert(rftl_submit(&f, i % 4, lba, bytes, arrival,
+				   &res[8].targets[i]));
+		assert(rftl_submit(&ctrl, i % 4, lba, bytes, arrival,
+				   &res[7].targets[i]));
+		if (i % 32 == 31) {
+			now += 100000000ULL;
+			rftl_advance(&f, now);
+			rftl_advance(&ctrl, now);
+		}
+	}
+	now += 100000000ULL;
+	rftl_advance(&f, now);
+	rftl_advance(&ctrl, now);
+	copy_result(&f, &res[8]);
+	copy_result(&ctrl, &res[7]);
+	assert_drained(&f, &res[8], N);
+	assert_drained(&ctrl, &res[7], N);
+	compare_core(&res[7], &res[8], g.num_channels, 0, N);
+	assert(res[8].s.direct_commits == N && res[8].s.direct_requests == N);
+	assert(res[8].s.direct_entries > N);
+	assert(res[8].s.direct_owner_entries == res[8].s.direct_entries);
+	assert(!res[8].s.direct_pending_fragments);
+	assert(!res[7].s.direct_commits);
+	rftl_destroy(&f);
+	rftl_destroy(&ctrl);
+}
+
+enum { PROD_N = 96 };
+struct producer_ctx {
+	struct read_ftl *f;
+	u32 id;
+	atomic_int go;
+	u64 targets[PROD_N];
+	struct rftl_event_stats s;
+};
+
+static void *direct_producer(void *arg)
+{
+	struct producer_ctx *p = arg;
+	u32 i;
+
+	while (!atomic_load_explicit(&p->go, memory_order_acquire))
+		sched_yield();
+	for (i = 0; i < PROD_N; i++) {
+		u64 arrival = (u64)(PROD_N - i) * 10000ULL + p->id;
+		u64 lba = (i % 4) ? (i % 64) : (1 + 4096 + i % 1024);
+		u32 bytes = (!(i % 31)) ? RFTL_MAX_IO :
+			    (!(i % 7) ? 8192 : 512);
+		u64 spins = 0;
+
+		if (bytes == RFTL_MAX_IO)
+			lba = 1 + (lba & ~4095ULL);
+		while (!rftl_submit(p->f, p->id, lba, bytes, arrival,
+				    &p->targets[i])) {
+			assert(++spins < 100000000ULL);
+			sched_yield();
+		}
+	}
+	return NULL;
+}
+
+/* Four real producer threads submit simultaneously through independent SPSC
+ * Dispatcher queues while four owners advance overlapping windows. */
+static void test_direct_four_producers(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct mt_ctx ctx[4];
+	struct producer_ctx pc[4];
+	struct rftl_event_stats s;
+	pthread_t poll[4], prod[4];
+	atomic_ullong clock = 100000000ULL;
+	u32 i, j;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.bulk_reclaim = true;
+	o.local_accounting = true;
+	o.generation_fast_poll = true;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .clock = &clock };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&poll[i], NULL, poll_worker, &ctx[i]));
+	}
+	for (i = 0; i < 4; i++) {
+		pc[i] = (struct producer_ctx){ .f = &f, .id = i };
+		atomic_init(&pc[i].go, 0);
+		assert(!pthread_create(&prod[i], NULL, direct_producer,
+				       &pc[i]));
+	}
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&pc[i].go, 1, memory_order_release);
+	for (i = 0; i < 4; i++)
+		pthread_join(prod[i], NULL);
+	wait_completed(&f, 4 * PROD_N);
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(poll[i], NULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 4 * PROD_N && s.completed == 4 * PROD_N);
+	assert(f.host_reads == 4 * PROD_N && !s.pending && !s.active);
+	assert(s.direct_commits == 4 * PROD_N);
+	assert(s.direct_entries == s.direct_owner_entries);
+	assert(!s.direct_pending_fragments);
+	assert(s.direct_peak_queue > 0);
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < PROD_N; j++)
+			assert(pc[i].targets[j]);
+	assert(s.heap_overflow == 0);
+	rftl_destroy(&f);
+}
+
+static void test_direct_queue_backpressure(void)
+{
+	enum { N = 512 };
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 targets[N];
+	u32 accepted = 0;
+	u64 now = 10000000000ULL;
+	u64 spins = 0;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 1;
+	o.event_batch = true;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 1;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	while (accepted < N) {
+		if (rftl_submit(&f, 0, 0, 512, (u64)accepted * 1000ULL,
+				&targets[accepted])) {
+			accepted++;
+		} else {
+			rftl_event_snapshot(&f, &s);
+			if (!s.direct_queue_full)
+				break;
+			assert(++spins < 1000000ULL);
+			now += 1000000000ULL;
+			rftl_advance(&f, now);
+		}
+	}
+	assert(accepted == N);
+	rftl_event_snapshot(&f, &s);
+	assert(s.direct_queue_full > 0 && s.direct_retries > 0);
+	now += 1000000000ULL;
+	rftl_advance(&f, now);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == N && s.completed == N && f.host_reads == N);
+	assert(!s.direct_pending_fragments && !s.pending && !s.active);
+	assert(s.direct_entries == s.direct_owner_entries);
+	for (u32 i = 0; i < N; i++)
+		assert(targets[i]);
+	rftl_destroy(&f);
+}
+
+static void test_direct_reset_drain(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 targets[32];
+	u32 i;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 16; i++)
+		assert(rftl_submit(&f, i % 4, i, 512, 0, &targets[i]));
+	rftl_event_quiesce(&f, true);
+	rftl_poll_worker(&f, 100000000ULL, 0, 4);
+	rftl_event_snapshot(&f, &s);
+	assert(s.direct_pending_fragments == 16 && s.submitted == 16);
+	assert(!s.completed);
+	rftl_reset(&f);
+	rftl_event_snapshot(&f, &s);
+	assert(!s.submitted && !s.completed && !s.direct_pending_fragments);
+	assert(!s.direct_commits && !s.direct_entries);
+	rftl_event_quiesce(&f, false);
+	for (i = 0; i < 8; i++)
+		assert(rftl_submit(&f, i % 4, i, 512, 0, &targets[i]));
+	rftl_advance(&f, 100000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 8 && s.completed == 8 && f.host_reads == 8);
+	assert(!s.direct_pending_fragments && !s.pending && !s.active);
+	rftl_destroy(&f);
+}
+
+static void test_direct_validation(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.owner_lookup_flush = false;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 4;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(rftl_event_init(&f, &o, 0, 0) == -22);
+	rftl_destroy(&f);
+	o.owner_lookup_flush = true;
+	o.dispatcher_count = 0;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(rftl_event_init(&f, &o, 0, 0) == -22);
+	rftl_destroy(&f);
+	o.dispatcher_count = 4;
+	o.channel_local = false;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(rftl_event_init(&f, &o, 0, 0) == -22);
+	rftl_destroy(&f);
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -898,6 +1161,11 @@ int main(void)
 	test_generation_fast_poll_concurrency();
 	test_poll_accounting();
 	test_owner_lookup_flush();
+	test_direct_dispatch_parity();
+	test_direct_four_producers();
+	test_direct_queue_backpressure();
+	test_direct_reset_drain();
+	test_direct_validation();
 	puts("event opt2: checks passed");
 	return 0;
 }

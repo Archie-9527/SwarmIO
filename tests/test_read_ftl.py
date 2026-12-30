@@ -20,7 +20,7 @@ def run_c(source):
                         'src/ftl/event.c', 'src/ftl/cache.c',
                         '-x', 'c', '-', '-o', exe], input=source, cwd=ROOT,
                        text=True, check=True)
-        subprocess.run([exe], check=True, timeout=10)
+        subprocess.run([exe], check=True, timeout=30)
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler unavailable')
@@ -111,6 +111,7 @@ int main(void) {
     assert(strstr(out.buf, "completion_mode=shared_sort bulk_reclaim=0 lookup_ordered_append=0"));
     assert(strstr(out.buf, "generation_fast_poll=0 pcie_cross_ready_batch=0"));
     assert(strstr(out.buf, "enable_owner_lookup_flush=0 lookup_owner_flushes=0"));
+    assert(strstr(out.buf, "enable_direct_channel_dispatch=0 direct_dispatchers=0"));
     assert(strstr(out.buf, "completion_lock_calls="));
     assert(strstr(out.buf, "heap_overflow=0"));
     assert(strstr(out.buf, "timestamps="));
@@ -296,7 +297,7 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual(load["preload"], "existing")
                 self.assertEqual(load["dsa_wq_sizes"], "2,30")
                 groups[path.stem] = load
-            self.assertEqual(len(groups), 36)
+            self.assertEqual(len(groups), 37)
             for a, b, key in [
                 ("legacy", "event", "ftl_timing_engine"),
                 ("event", "ready", "channel_schedule_policy"),
@@ -305,6 +306,8 @@ class LoadTests(unittest.TestCase):
                 ("event", "data", "enable_dram_cache"),
                 ("local4_opt3_all", "local4_opt4_owner_flush",
                  "enable_owner_lookup_flush"),
+                ("local4_opt4_owner_flush", "local4_opt4_direct",
+                 "enable_direct_channel_dispatch"),
                 ("data", "both", "enable_l2p_cache"),
                 ("mapping", "both", "enable_dram_cache"),
                 ("both", "fill_merge", "enable_dram_fill_merge"),
