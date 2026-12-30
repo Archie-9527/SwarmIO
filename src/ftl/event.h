@@ -10,6 +10,8 @@ enum rftl_fill { RFTL_SECTORS, RFTL_LOGICAL, RFTL_PHYSICAL };
 struct rftl_options {
 	bool event_driven, ready_first, enable_channel_backfill;
 	bool parallel_channels, pool_backpressure, measure_runtime;
+	/* Opt2: independently selectable optimization paths. */
+	bool channel_local, single_page_fastpath, event_batch, pcie_batch, profile_events;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
 	bool enable_dram_cache, enable_dram_fill_merge, enable_l2p_cache;
@@ -21,6 +23,7 @@ struct rftl_options {
 	u64 dram_bandwidth_bytes_per_sec;
 	enum rftl_replace data_policy, map_policy;
 	enum rftl_fill fill;
+	u32 event_batch_size, pcie_batch_size, worker_count;
 };
 
 #define RFTL_OPTIONS_DEFAULT                 \
@@ -39,7 +42,9 @@ struct rftl_options {
 	  .l2p_cache_miss_penalty_ns = 4000, \
 	  .dram_read_latency_ns = 80,        \
 	  .dram_write_latency_ns = 80,       \
-	  .dram_bandwidth_bytes_per_sec = 51200000000ULL }
+	  .dram_bandwidth_bytes_per_sec = 51200000000ULL, \
+	  .event_batch_size = 128,            \
+	  .pcie_batch_size = 32 }
 
 struct rftl_event_stats {
 	u64 submitted, completed, retries, late_admissions, events;
@@ -54,6 +59,20 @@ struct rftl_event_stats {
 	u64 admission_delay_ns, max_admission_delay_ns;
 	u64 issue_checks, ready_checks, gap_checks, channel_runs, assisted_runs;
 	u64 pressure_stops, advance_calls, advance_ns, max_advance_ns, detach_ns;
+	/* Opt2 detailed execution statistics. Timers after `timestamps` require
+	 * event_profile. Keep this block after metadata_bytes so the historical
+	 * replay snapshot prefix remains ABI-stable. */
+	u64 timestamps, budget_exhausted, max_heap_depth;
+	u64 lookup_batches, lookup_batch_items, lookup_heap_saved, max_lookup_depth;
+	u64 fastpath_reads, fastpath_lookups;
+	u64 local_windows, local_worker_polls, pcie_batches, pcie_hosts, pcie_max_batch;
+	u64 profile_admit_ns, profile_heap_push_ns, profile_heap_pop_ns;
+	u64 profile_transition_ns, profile_arbitrate_ns, profile_commit_ns;
+	u64 profile_publish_ns, profile_release_ns, profile_wait_ns, profile_merge_ns;
+	u64 profile_admit_calls, profile_heap_push_calls, profile_heap_pop_calls;
+	u64 profile_transition_calls, profile_arbitrate_calls, profile_commit_calls;
+	u64 profile_publish_calls, profile_release_calls, profile_wait_calls;
+	u64 profile_merge_calls;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -67,6 +86,9 @@ void rftl_batch_lock(struct read_ftl *ftl);
 void rftl_batch_unlock(struct read_ftl *ftl);
 bool rftl_backpressured(struct read_ftl *ftl);
 void rftl_poll(struct read_ftl *ftl, u64 now);
+/* Channel-local mode uses the global worker index, not worker->id (which is
+ * local to a service unit), to select statically owned channels. */
+void rftl_poll_worker(struct read_ftl *ftl, u64 now, u32 worker, u32 workers);
 void rftl_barrier_locked(struct read_ftl *ftl);
 bool rftl_submit_locked(struct read_ftl *ftl, u32 dispatcher, u64 slba, u32 bytes, u64 arrival,
 			u64 *target);

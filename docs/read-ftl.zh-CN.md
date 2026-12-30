@@ -1,6 +1,6 @@
 # SwarmIO 只读 FTL
 
-本文的调度说明以阶段一的 `ftl_timing_engine=legacy` 为准。新分支支持在加载时选择 [阶段二事件调度和阶段四缓存](read-ftl-stage2-stage4.zh-CN.md)，包括独立开关、消融配置和统计口径。
+本文的调度说明以阶段一的 `ftl_timing_engine=legacy` 为准。新分支支持在加载时选择 [阶段二事件调度和阶段四缓存](read-ftl-stage2-stage4.zh-CN.md)，包括独立开关、消融配置和统计口径；事件引擎的 Opt2 细粒度统计、快速路径和独立 Channel 方案见 [Opt2 设计](read-ftl-stage2-opt2.zh-CN.md)。
 
 `v2-readftl` 在同一个模块中提供两种时序后端。在配置文件的 `[load]` 段设置 `model_type`，也可以用 `scripts/load.sh --model-type` 覆盖。切换时先排空并卸载，不能在运行中的设备上修改映射或时钟。
 

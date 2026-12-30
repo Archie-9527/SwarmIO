@@ -46,6 +46,12 @@ static void record(FILE *out, struct read_ftl *f, u32 n,
 	assert(!s->retries && !s->pending && !s->active);
 	for (i = 0; i < n; i++)
 		assert(targets[i]);
+#ifdef OPT2_IGNORE_PEAKS
+	/* Partitioned clocks commit per-Channel pending/active counters at
+	 * different wall points. The aggregate peak is instrumentation, not a
+	 * request deadline or a progress counter, so exact replay masks it. */
+	s->peak_pending = s->peak_active = 0;
+#endif
 	assert(fwrite(targets, sizeof(*targets), n, out) == n);
 	assert(fwrite(host, sizeof(host), 1, out) == 1);
 	/* The common prefix contains only u64 counters. Pool sizes differ. */
@@ -66,6 +72,27 @@ static void random_read(FILE *out, u32 mode, u32 limit)
 	double start, elapsed;
 
 	o.event_driven = true;
+#ifdef OPT2_FASTPATH
+#ifdef OPT2_HAVE_OPTIONS
+	o.single_page_fastpath = true;
+#endif
+#endif
+#ifdef OPT2_BATCH
+#ifdef OPT2_HAVE_OPTIONS
+	o.event_batch = true;
+#endif
+#endif
+#ifdef OPT2_PCIE_BATCH
+#ifdef OPT2_HAVE_OPTIONS
+	o.pcie_batch = true;
+#endif
+#endif
+#ifdef OPT2_LOCAL
+#ifdef OPT2_HAVE_OPTIONS
+	o.channel_local = true;
+	o.worker_count = 1;
+#endif
+#endif
 	o.ready_first = mode > 0;
 	o.enable_channel_backfill = mode == 2;
 	assert(!rftl_init(&f, &geo, 20ULL << 30, 256ULL << 20, true, 4));
@@ -99,6 +126,11 @@ static void random_read(FILE *out, u32 mode, u32 limit)
 	printf(",%.3f,%.3f,%.3f", (double)s.issue_checks / N,
 	       (double)s.ready_checks / N, (double)s.gap_checks / N);
 #endif
+#ifdef OPT2_HAVE_OPTIONS
+	printf(",%.3f,%.3f,%.3f", (double)s.fastpath_lookups / N,
+	       (double)s.lookup_batch_items / N,
+	       (double)s.max_lookup_depth);
+#endif
 	puts("");
 	rftl_destroy(&f);
 }
@@ -130,6 +162,36 @@ static void mixed(FILE *out, u32 seed)
 	o.enable_dram_fill_merge = o.enable_dram_cache && (flags & 512);
 	o.enable_dram_timing = o.enable_dram_cache && (flags & 1024);
 	o.enable_dram_contention = o.enable_dram_timing && (flags & 2048);
+#ifdef OPT2_LOCAL
+	/* The channel-local engine intentionally supports the no-Stage4 case.
+	 * Disable cache feedback identically in the control and new builds. */
+	o.enable_dram_cache = false;
+	o.enable_l2p_cache = false;
+	o.enable_dram_fill_merge = false;
+	o.enable_dram_timing = false;
+	o.enable_dram_contention = false;
+#endif
+#ifdef OPT2_FASTPATH
+#ifdef OPT2_HAVE_OPTIONS
+	o.single_page_fastpath = true;
+#endif
+#endif
+#ifdef OPT2_BATCH
+#ifdef OPT2_HAVE_OPTIONS
+	o.event_batch = true;
+#endif
+#endif
+#ifdef OPT2_PCIE_BATCH
+#ifdef OPT2_HAVE_OPTIONS
+	o.pcie_batch = true;
+#endif
+#endif
+#ifdef OPT2_LOCAL
+#ifdef OPT2_HAVE_OPTIONS
+	o.channel_local = true;
+	o.worker_count = 1;
+#endif
+#endif
 	o.dram_cache_capacity_mb = 1;
 	o.l2p_cache_capacity_kb = 32;
 	o.fill = (seed / 3) % 3;
@@ -158,8 +220,10 @@ int main(int argc, char **argv)
 	for (u32 mode = 0; mode < 3; mode++)
 		for (u32 limit = 256; limit <= 4096; limit *= 4)
 			random_read(out, mode, limit);
+#ifndef OPT2_ONLY_RANDOM
 	for (u32 seed = 0; seed < 192; seed++)
 		mixed(out, seed);
+#endif
 	assert(!fclose(out));
 	return 0;
 }

@@ -13,7 +13,11 @@ def variants():
                 page_buffer_slots="1", enable_nand_pipeline="0", nand_command_ns="0",
                 enable_dram_cache="0", enable_l2p_cache="0", enable_dram_fill_merge="0",
                 enable_dram_timing="0", enable_dram_contention="0",
-                ftl_metadata_backend="system_ram")
+                ftl_metadata_backend="system_ram", event_engine="global",
+                event_channel_assignment="static", event_workers="0",
+                enable_single_page_fastpath="0", enable_event_batch="0",
+                event_batch_size="128", enable_pcie_batch="0",
+                event_pcie_batch_size="32", event_profile="0")
     ready = dict(channel_schedule_policy="ready_first")
     backfill = dict(ready, enable_channel_backfill="1")
     slots = dict(page_buffer_slots="2")
@@ -27,6 +31,11 @@ def variants():
     merge = dict(both, enable_dram_fill_merge="1")
     timing = dict(both, enable_dram_timing="1")
     contention = dict(timing, enable_dram_contention="1")
+    fastpath = dict(enable_single_page_fastpath="1")
+    batch = dict(enable_event_batch="1")
+    pcie_batch = dict(enable_pcie_batch="1")
+    local1 = dict(event_engine="channel_local", event_workers="1")
+    local4 = dict(event_engine="channel_local", event_workers="4")
     groups = {
         "legacy": dict(ftl_timing_engine="legacy"), "event": {},
         "ready": ready, "backfill": backfill, "slots": slots, "pipeline": pipeline,
@@ -34,6 +43,15 @@ def variants():
         "data": data, "mapping": mapping, "both": both, "fill_merge": merge,
         "dram_timing": timing, "dram_contention": contention,
         "combined": {**stage2, **merge, **contention},
+        "fastpath": fastpath, "event_batch": batch, "pcie_batch": pcie_batch,
+        "local1": local1, "local4": local4,
+        "local1_stage2": {**local1, **stage2},
+        "local4_stage2": {**local4, **stage2},
+        "local4_fastpath": {**local4, **fastpath},
+        "local4_batch": {**local4, **batch},
+        "local4_pcie_batch": {**local4, **pcie_batch},
+        "local4_all": {**local4, **fastpath, **batch, **pcie_batch,
+                        **stage2},
     }
     for name, changes in groups.items():
         yield name, {**base, **changes}

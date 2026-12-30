@@ -494,8 +494,18 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	unsigned short new_local_queue_head;
 
 	/* empty */
-	if (local_queue->head == local_queue_tail)
+	if (local_queue->head == local_queue_tail) {
+		/* A channel-local owner may have NAND work from another Worker's
+		 * input even when this Worker has no local DMA slot. Progress must
+		 * not depend on this queue being non-empty. */
+		if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
+			rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
+					 worker->disp_id *
+							 vdev->config.num_workers_per_service_unit +
+						 worker->id,
+					 vdev->config.num_workers);
 		return;
+	}
 
 #ifdef CONFIG_SWARMIO_COMMIT
 	struct swarmio_commit_queue *commit_q = worker->commit_queue;
@@ -557,7 +567,10 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	/* Poll even if no further SQ entries arrive. Model progress is
 	 * independent of the order in which DMA callbacks fire. */
 	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
-		rftl_poll(vdev->ns[0].ftl, ktime_get_ns());
+		rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
+				 worker->disp_id * vdev->config.num_workers_per_service_unit +
+					 worker->id,
+				 vdev->config.num_workers);
 
 	/* loop2: completion */
 	i = local_queue->head;

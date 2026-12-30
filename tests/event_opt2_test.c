@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Opt2 tests: every optimization is compared with its disabled control path.
+ * The channel-local engine intentionally supports the no-Stage4 case only. */
+#define _POSIX_C_SOURCE 200809L
+#include "event.h"
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { TRACE_N = 1024, MT_N = 2048 };
+#define MAX_CHANNELS 8
+
+struct run_result {
+	u64 targets[MT_N];
+	struct rftl_event_stats s;
+	u64 pcie_free, host_reads, host_bytes;
+	u64 pcie_busy_ns, pcie_wait_ns, model_latency_ns, max_model_latency_ns;
+	struct rftl_stats cs[MAX_CHANNELS];
+};
+
+static struct run_result res[6];
+
+static struct rftl_geometry geometry(u32 channels)
+{
+	struct rftl_geometry g = {
+		.num_channels = channels, .luns_per_channel = 2, .planes_per_lun = 1,
+		.blocks_per_plane = 8, .flash_pages_per_block = 256,
+		.logical_page_bytes = 4096, .flash_page_bytes = 16384,
+		.nand_read_ns = 4000, .controller_and_mapping_ns = 500,
+		.channel_bytes_per_sec = 2048000000ULL,
+		.pcie_bytes_per_sec = 64000000000ULL,
+		.enable_page_coalescing = true, .enable_page_buffer = true,
+		.enable_inflight_merge = true, .layout = RFTL_CHANNEL_FIRST,
+		.mapping_seed = 42, .nand_output_granularity_bytes = 512,
+	};
+
+	return g;
+}
+
+static struct rftl_options base_options(void)
+{
+	struct rftl_options o = RFTL_OPTIONS_DEFAULT;
+
+	o.event_driven = true;
+	o.parallel_channels = false;
+	o.event_pool_entries = 4096;
+	o.dram_cache_capacity_mb = 1;
+	o.l2p_cache_capacity_kb = 32;
+	return o;
+}
+
+static struct rftl_options staged_options(void)
+{
+	struct rftl_options o = base_options();
+
+	o.ready_first = true;
+	o.enable_channel_backfill = true;
+	o.enable_pending_merge = true;
+	o.enable_output_coalescing = true;
+	o.enable_nand_pipeline = true;
+	o.page_buffer_slots = 2;
+	o.nand_command_ns = 50;
+	return o;
+}
+
+static u32 draw(u32 *r)
+{
+	u32 a = *r;
+
+	a ^= a << 13;
+	a ^= a >> 17;
+	a ^= a << 5;
+	return *r = a;
+}
+
+static void copy_result(struct read_ftl *f, struct run_result *r)
+{
+	u32 i;
+
+	rftl_event_snapshot(f, &r->s);
+	r->pcie_free = f->pcie_free;
+	r->host_reads = f->host_reads;
+	r->host_bytes = f->host_bytes;
+	r->pcie_busy_ns = f->pcie_busy_ns;
+	r->pcie_wait_ns = f->pcie_wait_ns;
+	r->model_latency_ns = f->model_latency_ns;
+	r->max_model_latency_ns = f->max_model_latency_ns;
+	memset(r->cs, 0, sizeof(r->cs));
+	for (i = 0; i < f->g.num_channels; i++)
+		r->cs[i] = f->channels[i].stats;
+}
+
+static void assert_drained(struct read_ftl *f, struct run_result *r, u32 n)
+{
+	u64 groups = 0;
+	u32 i;
+
+	for (i = 0; i < f->g.num_channels; i++)
+		groups += r->cs[i].groups;
+	assert(r->s.submitted == n && r->s.completed == n && r->host_reads == n);
+	assert(!r->s.pending && !r->s.active && groups);
+	for (i = 0; i < n; i++)
+		assert(r->targets[i]);
+}
+
+static void submit_trace(struct read_ftl *f, u32 seed, int fixed_512, u64 *targets,
+			 u32 n, int advance)
+{
+	u32 i, rng = seed + 1;
+
+	for (i = 0; i < n; i++) {
+		u64 lba = draw(&rng) % (i % 3 ? 4096 : 65536);
+		u32 bytes = fixed_512 ? 512 : 512 << (draw(&rng) % 4);
+		u64 t = (u64)(i / 16) * 750;
+
+		assert(rftl_submit(f, i / 8 % 4, lba, bytes, t, &targets[i]));
+		if (advance && i % 16 == 15)
+			rftl_advance(f, t + 600);
+	}
+}
+
+static void run_trace(struct read_ftl *f, const struct rftl_geometry *g,
+		      struct rftl_options o, u32 seed, int fixed_512,
+		      struct run_result *r)
+{
+	assert(!rftl_init(f, g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(f, &o, 0, 0));
+	submit_trace(f, seed, fixed_512, r->targets, TRACE_N, 1);
+	rftl_advance(f, 100000000ULL);
+	copy_result(f, r);
+	assert_drained(f, r, TRACE_N);
+}
+
+#define SAME(field) assert(a->s.field == b->s.field)
+static void compare_core(const struct run_result *a, const struct run_result *b,
+			 u32 channels, int peaks, u32 n)
+{
+	assert(!memcmp(a->targets, b->targets, n * sizeof(*a->targets)));
+	assert(a->pcie_free == b->pcie_free);
+	assert(a->host_reads == b->host_reads && a->host_bytes == b->host_bytes);
+	assert(a->pcie_busy_ns == b->pcie_busy_ns);
+	assert(a->pcie_wait_ns == b->pcie_wait_ns);
+	assert(a->model_latency_ns == b->model_latency_ns);
+	assert(a->max_model_latency_ns == b->max_model_latency_ns);
+	SAME(submitted);
+	SAME(completed);
+	SAME(retries);
+	SAME(late_admissions);
+	SAME(events);
+	SAME(pending);
+	SAME(pending_wait_ns);
+	SAME(active);
+	SAME(batch_merges);
+	SAME(pending_merges);
+	SAME(output_merges);
+	SAME(backfills);
+	SAME(bypasses);
+	SAME(pipeline_reads);
+	SAME(overlap_ns);
+	SAME(command_ns);
+	SAME(buffer_evictions);
+	SAME(data_hits);
+	SAME(data_misses);
+	SAME(data_evictions);
+	SAME(fill_merges);
+	SAME(fill_bytes);
+	SAME(map_hits);
+	SAME(map_misses);
+	SAME(map_evictions);
+	SAME(map_penalty_ns);
+	SAME(dram_read_bytes);
+	SAME(dram_write_bytes);
+	SAME(dram_wait_ns);
+	SAME(dram_busy_ns);
+	SAME(issue_checks);
+	SAME(ready_checks);
+	SAME(gap_checks);
+	SAME(channel_runs);
+	SAME(assisted_runs);
+	SAME(pressure_stops);
+	SAME(admission_delay_ns);
+	SAME(max_admission_delay_ns);
+	if (peaks) {
+		SAME(peak_pending);
+		SAME(peak_active);
+	}
+	assert(!memcmp(a->cs, b->cs, channels * sizeof(*a->cs)));
+}
+
+static void test_fastpath(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+
+	run_trace(&f, &g, o, 21, 1, &res[0]);
+	rftl_destroy(&f);
+	o.single_page_fastpath = true;
+	run_trace(&f, &g, o, 21, 1, &res[1]);
+	rftl_destroy(&f);
+	compare_core(&res[0], &res[1], g.num_channels, 1, TRACE_N);
+	assert(res[1].s.fastpath_reads == TRACE_N);
+	assert(res[1].s.fastpath_lookups == TRACE_N);
+	assert(!res[0].s.fastpath_reads && !res[0].s.fastpath_lookups);
+}
+
+static void test_event_batch(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+
+	run_trace(&f, &g, o, 31, 0, &res[0]);
+	rftl_destroy(&f);
+	o.event_batch = true;
+	run_trace(&f, &g, o, 31, 0, &res[1]);
+	rftl_destroy(&f);
+	compare_core(&res[0], &res[1], g.num_channels, 1, TRACE_N);
+	assert(res[1].s.lookup_batches > 0);
+	assert(res[1].s.lookup_batch_items == res[1].s.lookup_heap_saved);
+	assert(res[1].s.lookup_heap_saved >= res[1].s.submitted);
+	assert(res[1].s.max_lookup_depth > 0);
+}
+
+static void test_poll_budget(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = base_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 target[64];
+	u32 i;
+
+	o.event_batch = true;
+	o.event_batch_size = 17;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 64; i++)
+		assert(rftl_submit(&f, 0, i, 512, (u64)i * 10000, &target[i]));
+	rftl_poll(&f, 10000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.timestamps == 17 && s.budget_exhausted == 1);
+	rftl_advance(&f, 100000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 64 && s.completed == 64 && !s.pending && !s.active);
+	rftl_destroy(&f);
+}
+
+static void test_profile(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 targets[32];
+	u32 i;
+
+	o.profile_events = true;
+	o.measure_runtime = true;
+	o.event_batch = true;
+	o.single_page_fastpath = true;
+	o.pcie_batch = true;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 32; i++)
+		assert(rftl_submit(&f, i % 4, i, 512, (u64)(i / 8) * 750,
+				   &targets[i]));
+	rftl_advance(&f, 100000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 32 && s.completed == 32);
+	assert(s.profile_admit_calls > 0 && s.profile_heap_push_calls > 0);
+	assert(s.profile_heap_pop_calls > 0);
+	assert(s.profile_transition_calls == s.events);
+	assert(s.profile_arbitrate_calls > 0 && s.profile_commit_calls > 0);
+	assert(s.profile_publish_calls > 0 && s.profile_release_calls > 0);
+	assert(s.timestamps > 0);
+	assert(s.profile_admit_ns + s.profile_transition_ns +
+		       s.profile_heap_push_ns + s.profile_heap_pop_ns +
+		       s.profile_arbitrate_ns + s.profile_commit_ns +
+		       s.profile_publish_ns + s.profile_release_ns > 0);
+	rftl_destroy(&f);
+
+	o.profile_events = false;
+	o.measure_runtime = false;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 8; i++)
+		assert(rftl_submit(&f, 0, i, 512, 0, &targets[i]));
+	rftl_advance(&f, 100000000ULL);
+	rftl_event_snapshot(&f, &s);
+	assert(!s.profile_admit_calls && !s.profile_heap_push_calls &&
+	       !s.profile_heap_pop_calls && !s.profile_transition_calls &&
+	       !s.profile_arbitrate_calls && !s.profile_commit_calls &&
+	       !s.profile_publish_calls && !s.profile_release_calls);
+	rftl_destroy(&f);
+}
+
+static void test_pcie_batch(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+
+	run_trace(&f, &g, o, 41, 0, &res[0]);
+	rftl_destroy(&f);
+	o.pcie_batch = true;
+	o.pcie_batch_size = 2;
+	run_trace(&f, &g, o, 41, 0, &res[1]);
+	rftl_destroy(&f);
+	compare_core(&res[0], &res[1], g.num_channels, 1, TRACE_N);
+	assert(res[0].s.pcie_batches == res[0].s.completed);
+	assert(res[0].s.pcie_max_batch == 0);
+	assert(res[1].s.pcie_batches > 0 && res[1].s.pcie_hosts == res[1].s.completed);
+	assert(res[1].s.pcie_max_batch <= 2);
+	assert(res[1].s.pcie_batches < res[0].s.pcie_batches);
+}
+
+static void test_channel_local(void)
+{
+	struct rftl_geometry g = geometry(3);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+
+	run_trace(&f, &g, o, 51, 0, &res[2]);
+	rftl_destroy(&f);
+	o.channel_local = true;
+	o.worker_count = 1;
+	run_trace(&f, &g, o, 51, 0, &res[3]);
+	rftl_destroy(&f);
+	compare_core(&res[2], &res[3], g.num_channels, 0, TRACE_N);
+	assert(res[3].s.local_windows > 0);
+
+	o.event_batch = true;
+	o.single_page_fastpath = true;
+	o.pcie_batch = true;
+	o.pcie_batch_size = 2;
+	run_trace(&f, &g, o, 51, 0, &res[4]);
+	rftl_destroy(&f);
+	compare_core(&res[2], &res[4], g.num_channels, 0, TRACE_N);
+	assert(res[4].s.lookup_heap_saved > 0);
+	assert(res[4].s.fastpath_reads > 0);
+}
+
+struct mt_ctx {
+	struct read_ftl *f;
+	u32 id;
+	u32 workers;
+	atomic_int stop;
+	atomic_ullong *clock;
+	u64 now;
+};
+
+static void *poll_worker(void *arg)
+{
+	struct mt_ctx *c = arg;
+
+	while (!atomic_load_explicit(&c->stop, memory_order_relaxed)) {
+		u64 now = c->clock ?
+				  atomic_fetch_add_explicit(c->clock, 1000000, memory_order_relaxed) :
+				  c->now;
+
+		rftl_poll_worker(c->f, now, c->id, c->workers);
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void wait_completed(struct read_ftl *f, u64 n)
+{
+	struct rftl_event_stats s;
+	u64 spins = 0;
+
+	for (;;) {
+		rftl_event_snapshot(f, &s);
+		if (s.completed == n)
+			return;
+		assert(++spins < 100000000ULL);
+		sched_yield();
+	}
+}
+
+/* Submit all requests first, then let four static owners close one common
+ * window. The control engine advances the same fixed input in one call. */
+static void test_local_multi_exact(void)
+{
+	struct rftl_geometry g = geometry(5);
+	struct rftl_options local_o = staged_options();
+	struct rftl_options ctrl_o = staged_options();
+	struct read_ftl f, ctrl;
+	struct mt_ctx ctx[4];
+	pthread_t th[4];
+	u32 i;
+
+	local_o.event_pool_entries = 8192;
+	local_o.channel_local = true;
+	local_o.worker_count = 4;
+	local_o.event_batch = true;
+	local_o.single_page_fastpath = true;
+	local_o.pcie_batch = true;
+	local_o.pcie_batch_size = 2;
+	ctrl_o.event_pool_entries = 8192;
+
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &local_o, 0, 0));
+	submit_trace(&f, 71, 1, res[1].targets, MT_N, 0);
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .now = 100000000ULL };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	wait_completed(&f, MT_N);
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	copy_result(&f, &res[1]);
+	assert_drained(&f, &res[1], MT_N);
+	rftl_destroy(&f);
+
+	assert(!rftl_init(&ctrl, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&ctrl, &ctrl_o, 0, 0));
+	submit_trace(&ctrl, 71, 1, res[0].targets, MT_N, 0);
+	rftl_advance(&ctrl, 100000000ULL);
+	copy_result(&ctrl, &res[0]);
+	assert_drained(&ctrl, &res[0], MT_N);
+	rftl_destroy(&ctrl);
+
+	compare_core(&res[0], &res[1], g.num_channels, 0, MT_N);
+}
+
+static void test_local_free_competition(void)
+{
+	struct rftl_geometry g = geometry(5);
+	struct rftl_options o = staged_options();
+	struct read_ftl f;
+	struct mt_ctx ctx[4];
+	struct rftl_event_stats s;
+	pthread_t th[4];
+	atomic_ullong clock = 100000000ULL;
+	u64 targets[4096];
+	u32 i, submitted = 0;
+	u64 spins = 0;
+
+	o.channel_local = true;
+	o.worker_count = 4;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .clock = &clock };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	while (submitted < 4096) {
+		if (rftl_submit(&f, submitted % 4, submitted % 4096, 512,
+				(u64)(submitted / 16) * 750, &targets[submitted])) {
+			submitted++;
+		} else {
+			assert(++spins < 100000000ULL);
+			sched_yield();
+		}
+	}
+	wait_completed(&f, submitted);
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 4096 && s.completed == 4096);
+	assert(f.host_reads == 4096 && !s.pending && !s.active);
+	for (i = 0; i < 4096; i++)
+		assert(targets[i]);
+	rftl_reset(&f);
+	rftl_event_snapshot(&f, &s);
+	assert(!s.submitted && !s.completed && !s.pending && !s.active);
+	rftl_destroy(&f);
+}
+
+int main(void)
+{
+	test_fastpath();
+	test_event_batch();
+	test_poll_budget();
+	test_profile();
+	test_pcie_batch();
+	test_channel_local();
+	test_local_multi_exact();
+	test_local_free_competition();
+	puts("event opt2: checks passed");
+	return 0;
+}

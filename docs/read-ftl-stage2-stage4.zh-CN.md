@@ -1,6 +1,6 @@
 # 只读 FTL 阶段二与阶段四
 
-优化分支 `v2-readftl-stage2-opt` 基于 `v2-readftl-stage2-stage4` 的 `ff84ab5`。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。
+优化分支 `v2-readftl-stage2-opt` 基于 `v2-readftl-stage2-stage4` 的 `ff84ab5`。未引入阶段三 Multi-plane Read，多个 Plane 仍共享同一 LUN 的阵列资源。下一阶段 Opt2 的统计、快速路径、批量 LOOKUP、独立 Channel 时钟和静态 Worker 分区见 [Opt2 设计与参数](read-ftl-stage2-opt2.zh-CN.md)；原有 Global 引擎仍是默认路径。
 
 ## 快速使用
 
@@ -37,7 +37,7 @@ python3 -B scripts/read_ftl_ablation.py \
 diff -u results/ablation-01/slots.conf results/ablation-01/pipeline.conf
 ```
 
-16 组配置统一使用 `mapping_mode=table`、`ftl_metadata_backend=system_ram`、`nand_command_ns=0`，沿用原来的物理布局、阶段一开关、缓存尺寸、编译参数、预加载和机器设置。因此 `legacy.conf` 也使用查表，对照原来的算术映射时请直接使用原配置。若要观察输出合并，保留至少一种同页复用机制。
+当前共 27 组配置，统一使用 `mapping_mode=table`、`ftl_metadata_backend=system_ram`、`nand_command_ns=0`，沿用原来的物理布局、阶段一开关、缓存尺寸、编译参数、预加载和机器设置。因此 `legacy.conf` 也使用查表，对照原来的算术映射时请直接使用原配置。若要观察输出合并，保留至少一种同页复用机制。原有 16 组保持不变，新增 Opt2 的 Global 单项开关和 Channel-local 单 Worker/四 Worker 对照。
 
 | 对照组（省略 .conf） | 观察内容 |
 | --- | --- |
@@ -50,6 +50,11 @@ diff -u results/ablation-01/slots.conf results/ablation-01/pipeline.conf
 | both → fill_merge | 只增加数据填充合并 |
 | both → dram_timing → dram_contention | 先计 DRAM 时间，再计共享总线竞争 |
 | combined | stage2 加两种缓存、填充合并、DRAM 时延和竞争 |
+| fastpath、event_batch、pcie_batch | Global 引擎分别打开 512 B 快速路径、LOOKUP 批量、有序 PCIe 批量发布 |
+| local1、local4 | 独立 Channel 时钟，单 Worker 与四 Worker 静态分区，关闭 Stage4 缓存反馈 |
+| local1_stage2、local4_stage2 | 独立 Channel 状态再加回填、流水线、pending/output 合并和命令耗时 |
+| local4_fastpath、local4_batch、local4_pcie_batch | 四 Worker 模式分别叠加单项优化 |
+| local4_all | 四 Worker 静态分区叠加 stage2、快速路径、批量 LOOKUP 和 PCIe 批量 |
 
 ## 阶段二的事件顺序
 
@@ -76,7 +81,7 @@ diff -u results/ablation-01/slots.conf results/ablation-01/pipeline.conf
 
 ## 优化版本的调度与背压
 
-Dispatcher 在接纳锁内为整条读预留全部片段并追加到输入链表。持有时钟锁的 Worker 一次摘走整批输入，释放接纳锁后拆分和排程。每次轮询最多推进 128 个完整时间戳，同一时间戳中的事件不会拆开。其他 Worker 仍可处理数据搬运和 CQ。模拟时钟不会越过尚未处理的事件，迟到的请求从当前时钟开始处理，不回滚已完成的传输。实时运行的到达顺序和请求分批仍会受 CPU 调度影响。
+Dispatcher 在接纳锁内为整条读预留全部片段并追加到输入链表。持有时钟锁的 Worker 一次摘走整批输入，释放接纳锁后拆分和排程。Global 每次轮询最多推进 `event_batch_size` 个完整时间戳（默认 128），同一时间戳中的事件不会拆开。其他 Worker 仍可处理数据搬运和 CQ。模拟时钟不会越过尚未处理的事件，迟到的请求从当前时钟开始处理，不回滚已完成的传输。实时运行的到达顺序和请求分批仍会受 CPU 调度影响。
 
 每个 LUN 仅将等待发射的队首加入 Channel 候选队列。零命令耗时下，受阻队首等本 LUN 阵列读或传输结束再重试。有命令耗时时也需在总线可用后重试。FCFS 直接检查通道队首。Ready First 分开维护已发射但尚未就绪的页和已就绪的页，按入队顺序处理同一就绪时间的候选。跨批回填只检查排在候选之前、已知就绪时间的传输。
 
@@ -88,7 +93,7 @@ Dispatcher 在接纳锁内为整条读预留全部片段并追加到输入链表
 
 每个 Channel 单独加锁，仲裁产生的新定时事件由时钟持有者按 Channel 编号加入共享堆。缓存、事件堆和时间戳的推进仍然串行。PCIe 锁仅在发布目标时间及读写 PCIe 统计时使用。上述开关只影响事件引擎。要对照原扫描算法，使用原提交 `ff84ab5`。
 
-本地可执行 `python3 -B scripts/check_event_replay.py --repeat 3`。脚本从 Git 导出 `ff84ab5`，分别编译旧版和当前工作树，比较每条请求的目标时间、通道计数、PCIe 计时及原有事件计数，排除变化的元数据大小。每轮包括 9 组 512 B 随机读和 192 组混合负载。`model_MIOPS` 按模型 PCIe 结束时间计算，`old_MIOPS` 和 `new_MIOPS` 是单线程用户态回放速率中位数。该测试不含内核、GPU 或 DSA。
+本地可执行 `python3 -B scripts/check_event_replay.py --repeat 3`。脚本从 Git 导出 `ff84ab5` 与 `e878e23`，显式打开 Opt2 的每个开关并分别与 Global/无缓存 Channel-local 对照，比较每条请求的目标时间、通道计数、PCIe 计时及原有事件计数，排除变化的元数据大小。每轮包括 9 组 512 B 随机读和 192 组混合负载。`model_MIOPS` 按模型 PCIe 结束时间计算，各变体的 wall 回放速率是单线程用户态中位数；Channel-local 对照只屏蔽 aggregate pending/active 峰值。该测试不含内核、GPU 或 DSA。细粒度统计和每个优化开关的说明见 [Opt2 设计](read-ftl-stage2-opt2.zh-CN.md)。
 
 ## 阶段四的缓存语义
 

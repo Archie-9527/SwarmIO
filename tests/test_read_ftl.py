@@ -31,6 +31,9 @@ class ReadFtlTests(unittest.TestCase):
     def test_event_engine_and_caches(self):
         run_c((ROOT / 'tests/event_ftl_test.c').read_text())
 
+    def test_event_opt2(self):
+        run_c((ROOT / 'tests/event_opt2_test.c').read_text())
+
     def test_snapshot_format(self):
         source = (ROOT / 'src/ftl/read_ftl.c').read_text()
         run_c(r'''
@@ -102,6 +105,10 @@ int main(void) {
     assert(strstr(out.buf, "channel_schedule_policy=ready_first"));
     assert(strstr(out.buf, "submitted=1 completed=1"));
     assert(strstr(out.buf, "event_parallel_channels=1 event_pool_backpressure=1 event_measure_runtime=0"));
+    assert(strstr(out.buf, "event_engine=global event_channel_assignment=static event_workers=0"));
+    assert(strstr(out.buf, "enable_single_page_fastpath=0 enable_event_batch=0 event_batch_size=128"));
+    assert(strstr(out.buf, "enable_pcie_batch=0 event_pcie_batch_size=32 event_profile=0"));
+    assert(strstr(out.buf, "timestamps="));
     assert(strstr(out.buf, "issue_checks=1 ready_checks=1"));
     assert(strstr(out.buf, "advance_calls=1 advance_ns=0 detach_ns=0"));
     assert(strstr(out.buf, "data_hits=0 data_misses=1"));
@@ -284,7 +291,7 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual(load["preload"], "existing")
                 self.assertEqual(load["dsa_wq_sizes"], "2,30")
                 groups[path.stem] = load
-            self.assertEqual(len(groups), 16)
+            self.assertEqual(len(groups), 27)
             for a, b, key in [
                 ("legacy", "event", "ftl_timing_engine"),
                 ("event", "ready", "channel_schedule_policy"),
@@ -300,6 +307,18 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, {key})
             self.assertEqual(groups["combined"]["enable_channel_backfill"], "1")
             self.assertEqual(groups["combined"]["enable_dram_fill_merge"], "1")
+            for a, b, key in [
+                ("event", "fastpath", "enable_single_page_fastpath"),
+                ("event", "event_batch", "enable_event_batch"),
+                ("event", "pcie_batch", "enable_pcie_batch"),
+                ("local4", "local4_fastpath", "enable_single_page_fastpath"),
+                ("local4", "local4_batch", "enable_event_batch"),
+                ("local4", "local4_pcie_batch", "enable_pcie_batch"),
+            ]:
+                self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, {key})
+            self.assertEqual(groups["local4"]["event_engine"], "channel_local")
+            self.assertEqual(groups["local4"]["event_workers"], "4")
+            self.assertEqual(groups["local4_all"]["enable_channel_backfill"], "1")
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
     def test_config_and_override(self):

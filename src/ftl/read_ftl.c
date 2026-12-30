@@ -72,6 +72,8 @@ EVENT_STRING(dram_cache_fill_policy, "sector");
 EVENT_STRING(l2p_cache_policy, "lru");
 EVENT_STRING(l2p_miss_model, "fixed");
 EVENT_STRING(ftl_metadata_backend, "system_ram");
+EVENT_STRING(event_engine, "global");
+EVENT_STRING(event_channel_assignment, "static");
 EVENT_PARAM(enable_channel_backfill, bool);
 EVENT_PARAM(enable_pending_merge, bool);
 EVENT_PARAM(enable_output_coalescing, bool);
@@ -82,6 +84,13 @@ EVENT_PARAM(event_pool_entries, uint);
 module_param_named(event_parallel_channels, options.parallel_channels, bool, 0444);
 module_param_named(event_pool_backpressure, options.pool_backpressure, bool, 0444);
 module_param_named(event_measure_runtime, options.measure_runtime, bool, 0444);
+module_param_named(enable_single_page_fastpath, options.single_page_fastpath, bool, 0444);
+module_param_named(enable_event_batch, options.event_batch, bool, 0444);
+module_param_named(event_batch_size, options.event_batch_size, uint, 0444);
+module_param_named(enable_pcie_batch, options.pcie_batch, bool, 0444);
+module_param_named(event_pcie_batch_size, options.pcie_batch_size, uint, 0444);
+module_param_named(event_profile, options.profile_events, bool, 0444);
+module_param_named(event_workers, options.worker_count, uint, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -116,9 +125,12 @@ static int parse_replace(const char *name, enum rftl_replace *policy)
 static int parse_event_options(void)
 {
 	options.event_driven = !strcmp(ftl_timing_engine, "event_driven");
+	options.channel_local = !strcmp(event_engine, "channel_local");
 	options.ready_first = !strcmp(channel_schedule_policy, "ready_first");
 	options.reserved = !strcmp(ftl_metadata_backend, "reserved_memory");
 	if ((!options.event_driven && strcmp(ftl_timing_engine, "legacy")) ||
+	    (strcmp(event_engine, "global") && strcmp(event_engine, "channel_local")) ||
+	    strcmp(event_channel_assignment, "static") ||
 	    (!options.ready_first && strcmp(channel_schedule_policy, "fcfs")) ||
 	    (!options.reserved && strcmp(ftl_metadata_backend, "system_ram")) ||
 	    strcmp(l2p_miss_model, "fixed") ||
@@ -290,6 +302,17 @@ int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 		kfree(ftl);
 		return ret;
 	}
+	if (options.channel_local) {
+		if (!options.worker_count)
+			options.worker_count = cfg->num_workers;
+		if (!options.worker_count || options.worker_count > cfg->num_workers) {
+			SWARMIO_ERROR("event_workers=%u is invalid for %u workers\n",
+				      options.worker_count, cfg->num_workers);
+			rftl_destroy(ftl);
+			kfree(ftl);
+			return -EINVAL;
+		}
+	}
 	if (options.reserved && cfg->storage_start > cfg->cmd_buffer_start &&
 	    cfg->cmd_buffer_size < cfg->storage_start - cfg->cmd_buffer_start) {
 		/* Reserve only the aligned tail after all SQ buffers. */
@@ -392,6 +415,21 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   o->enable_output_coalescing, o->enable_nand_pipeline, o->page_buffer_slots,
 		   o->nand_command_ns, o->event_pool_entries, ftl_metadata_backend,
 		   o->parallel_channels, o->pool_backpressure, o->measure_runtime);
+	seq_printf(out, "event_engine=%s event_channel_assignment=static event_workers=%u "
+		   "enable_single_page_fastpath=%u enable_event_batch=%u event_batch_size=%u "
+		   "enable_pcie_batch=%u event_pcie_batch_size=%u event_profile=%u\n",
+		   o->channel_local ? "channel_local" : "global", o->worker_count,
+		   o->single_page_fastpath, o->event_batch, o->event_batch_size,
+		   o->pcie_batch, o->pcie_batch_size, o->profile_events);
+	if (o->channel_local) {
+		u32 ch;
+
+		seq_puts(out, "channel_owners=");
+		for (ch = 0; ch < ftl->g.num_channels; ch++)
+			seq_printf(out, "%s%u", ch ? "," : "",
+				   (ch * o->worker_count) / ftl->g.num_channels);
+		seq_puts(out, "\n");
+	}
 	seq_printf(out, "enable_dram_cache=%u dram_cache_capacity_mb=%u dram_cache_line_bytes=%u "
 		   "dram_cache_ways=%u dram_cache_policy=%s dram_cache_fill_policy=%s "
 		   "dram_cache_hit_ns=%u enable_dram_fill_merge=%u\n",
@@ -423,6 +461,32 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.submitted, s.completed, s.retries, s.late_admissions, s.events, s.pending_wait_ns,
 		   s.batch_merges, s.pending_merges, s.output_merges, s.backfills, s.bypasses,
 		   s.pipeline_reads, s.overlap_ns, s.command_ns, s.buffer_evictions);
+	seq_printf(out, "timestamps=%llu budget_exhausted=%llu max_heap_depth=%llu "
+		   "lookup_batches=%llu lookup_batch_items=%llu lookup_heap_saved=%llu "
+		   "max_lookup_depth=%llu fastpath_reads=%llu fastpath_lookups=%llu "
+		   "local_windows=%llu local_worker_polls=%llu pcie_batches=%llu "
+		   "pcie_hosts=%llu pcie_max_batch=%llu\n",
+		   s.timestamps, s.budget_exhausted, s.max_heap_depth, s.lookup_batches,
+		   s.lookup_batch_items, s.lookup_heap_saved, s.max_lookup_depth,
+		   s.fastpath_reads, s.fastpath_lookups, s.local_windows,
+		   s.local_worker_polls, s.pcie_batches, s.pcie_hosts, s.pcie_max_batch);
+	seq_printf(out, "profile_admit_ns=%llu profile_heap_push_ns=%llu profile_heap_pop_ns=%llu "
+		   "profile_transition_ns=%llu profile_arbitrate_ns=%llu profile_commit_ns=%llu "
+		   "profile_publish_ns=%llu profile_release_ns=%llu profile_wait_ns=%llu "
+		   "profile_merge_ns=%llu\n",
+		   s.profile_admit_ns, s.profile_heap_push_ns, s.profile_heap_pop_ns,
+		   s.profile_transition_ns, s.profile_arbitrate_ns, s.profile_commit_ns,
+		   s.profile_publish_ns, s.profile_release_ns, s.profile_wait_ns,
+		   s.profile_merge_ns);
+	seq_printf(out, "profile_admit_calls=%llu profile_heap_push_calls=%llu "
+		   "profile_heap_pop_calls=%llu profile_transition_calls=%llu "
+		   "profile_arbitrate_calls=%llu profile_commit_calls=%llu "
+		   "profile_publish_calls=%llu profile_release_calls=%llu "
+		   "profile_wait_calls=%llu profile_merge_calls=%llu\n",
+		   s.profile_admit_calls, s.profile_heap_push_calls, s.profile_heap_pop_calls,
+		   s.profile_transition_calls, s.profile_arbitrate_calls,
+		   s.profile_commit_calls, s.profile_publish_calls, s.profile_release_calls,
+		   s.profile_wait_calls, s.profile_merge_calls);
 	seq_printf(out, "data_hits=%llu data_misses=%llu data_evictions=%llu fill_merges=%llu "
 		   "fill_bytes=%llu map_hits=%llu map_misses=%llu map_evictions=%llu map_penalty_ns=%llu "
 		   "dram_read_bytes=%llu dram_write_bytes=%llu dram_wait_ns=%llu dram_busy_ns=%llu\n",
