@@ -100,13 +100,18 @@ def load(args):
     ko = old.artifact(branch)
     values = settings(ko.parent, args.profile, args.pattern_256m, args.nand_read_ns)
     require(256 <= args.pool_entries <= 65536, '事件池允许 256 至 65536 个片段')
+    profile_values = dict(profiles[args.profile])
     values.update(event_parallel_channels=str(int(not args.serial_channels)),
                   event_pool_backpressure=str(int(not args.no_backpressure)),
                   event_measure_runtime=str(int(args.measure_runtime)),
                   event_pool_entries=str(args.pool_entries))
     if values['ftl_timing_engine'] != 'event_driven':
         require(not (args.serial_channels or args.no_backpressure or args.measure_runtime
-                     or args.pool_entries != 4096), '这些参数仅用于事件引擎')
+                     or args.profile_events or args.pool_entries != 4096),
+                '这些参数仅用于事件引擎')
+    if args.profile_events:
+        values['event_profile'] = '1'
+        profile_values['event_profile'] = '1'
     old.check_memory(Path('/proc/cmdline').read_text(), Path('/proc/iomem').read_text(), values)
     if args.pattern_256m:
         print('即将覆盖测试数据区前 256 MiB', flush=True)
@@ -124,7 +129,7 @@ def load(args):
     if values['ftl_timing_engine']=='event_driven':
         for key in execution:
             require(actual.get(key) == values[key], f'{key} 回读不匹配')
-        for key, val in profiles[args.profile].items():
+        for key, val in profile_values.items():
             require(actual.get(key)==val, f'{key} 回读不匹配')
     saved = dict(instance=old.load_identity(), load=values, profile=args.profile)
     path = ko.parent.parent/'active-load.json'
@@ -205,6 +210,8 @@ def main():
             p.add_argument('--serial-channels', action='store_true', help='关闭其他 Worker 协助仲裁')
             p.add_argument('--no-backpressure', action='store_true', help='事件池满时逐条重试')
             p.add_argument('--measure-runtime', action='store_true', help='测量推进时钟的实际开销')
+            p.add_argument('--profile-events', action='store_true',
+                           help='打开 event_profile 细粒度阶段计时（会明显影响吞吐）')
             p.add_argument('--pool-entries', type=int, default=4096)
             p.add_argument('--nand-read-ns',type=int,default=4000)
         if action in ('bench','smoke'):

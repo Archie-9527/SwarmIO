@@ -43,6 +43,17 @@ sudo python3 -B s6-opt2/go.py load event --measure-runtime
 `local4_stage2` 同时打开 Ready First、回填、pending/output 合并、流水线和
 命令阶段。正式吞吐对比关闭 `--measure-runtime`，先预热再重复至少 3 轮。
 
+需要定位 CPU 热点时，可额外加 `--profile-events` 打开 `event_profile=1`。
+它记录接纳、堆、事件转换、仲裁、提交、发布、归并和 Worker 等待的分段
+累计时间与调用次数，和 `--measure-runtime` 独立，但两者都会引入读钟
+开销，不能用于正式吞吐比较。`detach_ns` 在 Channel-local 路径仍为 0；
+应看 `profile_admit_ns`、`profile_transition_ns`、`profile_merge_ns` 和
+`profile_wait_ns`。
+
+```bash
+sudo python3 -B s6-opt2/go.py load local4_all --measure-runtime --profile-events
+```
+
 `channel_local` 只允许关闭 Stage4 数据缓存、填充合并、映射缓存和 DRAM
 计时；`enable_single_page_fastpath`、`enable_event_batch`、`enable_pcie_batch`
 以及 `event_profile` 可以分别打开。`event_workers=0` 在 local 模式下自动

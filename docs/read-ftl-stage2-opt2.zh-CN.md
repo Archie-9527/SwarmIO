@@ -171,6 +171,8 @@ sudo python3 -B s6-opt2/go.py bench --threads 4096 --reqs 16
 
 脚本从当前分支 `HEAD` 用 `git archive` 导出源码，构建后记录实际提交、模块哈希和 BaM 哈希；不直接编译可能含实验配置的工作树。加载前核对 DSA、预留内存和内核参数，加载后回读全部参数。`s6-opt2` 的 profile 与 `scripts/read_ftl_ablation.py` 保持一致，包括 `fastpath`、`event_batch`、`pcie_batch`、`local1`、`local4`、`local4_stage2`、`local4_fastpath`、`local4_batch`、`local4_pcie_batch` 和 `local4_all`。旧 `s6-opt/` 仍固定 `e878e23`，不能直接用来测试新分支。
 
+诊断时可给 `load` 增加 `--profile-events`，独立打开 `event_profile=1`；它和 `--measure-runtime` 都会引入读钟开销，不能用于正式吞吐数字。Channel-local 的 `detach_ns` 保持 0，应重点比较 `profile_admit_ns`、`profile_transition_ns`、`profile_arbitrate_ns`、`profile_merge_ns`、`profile_wait_ns` 及对应调用次数。
+
 ## 限制与后续
 
 - 不修改 NAND 参数、不减少事件、不改到达时间、不把目标时间写成统一值。
