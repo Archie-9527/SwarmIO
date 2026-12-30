@@ -389,7 +389,11 @@ def bench(args):
         (out/'summary.json').write_text(json.dumps(result,indent=2)+'\n')
         print(saved['profile'], f'{rate/1e6:.3f} MIOPS', {k:stats[k] for k in
               ('backfills','pipeline_reads','data_hits','map_hits','retries','pressure_stops',
-               'assisted_runs','checks_per_io','late_percent','advance_ns_per_io') if k in stats})
+               'assisted_runs','checks_per_io','late_percent','advance_ns_per_io',
+               'local_windows','coordinator_polls','window_io_completed',
+               'window_io_max','direct_commits','direct_entries',
+               'direct_queue_full','direct_pending_fragments',
+               'direct_peak_queue','local_worker_polls') if k in stats})
     print('结果',target)
 
 

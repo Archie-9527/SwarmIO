@@ -3172,18 +3172,28 @@ static void local_poll_owner(struct read_ftl *f, u64 now, u32 worker)
 	 * window. They only publish their generation for an active one. */
 	if (e->o.dedicated_coordinator) {
 		u32 generation;
-		bool active, done;
+		u32 done;
 
-		spin_lock(&e->local_lock);
-		generation = e->window_generation;
-		active = e->window_active;
-		done = active &&
-		       smp_load_acquire(&e->worker_generation[worker]) == generation;
-		spin_unlock(&e->local_lock);
-		if (active && !done)
-			local_worker_participate(f, now, worker, generation);
-		else if (unlikely(e->o.profile_events))
-			__atomic_add_fetch(&e->stats.poll_idle, 1, __ATOMIC_RELAXED);
+		/* The coordinator publishes a monotonically increasing generation
+		 * before setting window_active. Read only those scalars here: eight
+		 * N owners must not bounce local_lock while the coordinator is idle
+		 * or between windows. Real participation still uses the locked
+		 * barrier protocol. */
+		if (!smp_load_acquire(&e->window_active)) {
+			if (unlikely(e->o.profile_events))
+				__atomic_add_fetch(&e->stats.poll_idle, 1,
+						   __ATOMIC_RELAXED);
+			return;
+		}
+		generation = smp_load_acquire(&e->window_generation);
+		done = smp_load_acquire(&e->worker_generation[worker]);
+		if (done == generation || !smp_load_acquire(&e->window_active)) {
+			if (unlikely(e->o.profile_events))
+				__atomic_add_fetch(&e->stats.poll_duplicate, 1,
+						   __ATOMIC_RELAXED);
+			return;
+		}
+		local_worker_participate(f, now, worker, generation);
 		return;
 	}
 	if (READ_ONCE(e->quiescing) && !READ_ONCE(e->draining))
