@@ -85,7 +85,7 @@ def add_topology_args(parser):
                             help='Opt4 拓扑/绑核覆盖；省略时使用配置值')
 
 
-def apply_topology(values, args):
+def apply_topology(values, args, for_plan=False):
     for key, flag, kind in TOPOLOGY_ARGS:
         value = getattr(args, key, None)
         if value is not None:
@@ -98,6 +98,14 @@ def apply_topology(values, args):
     values.setdefault('enable_dedicated_coordinator', '0')
     values.setdefault('enable_owner_lookup_flush', '0')
     values.setdefault('enable_direct_channel_dispatch', '0')
+    if for_plan:
+        early = {k: values.get(k, '0') for k in (
+            'enable_dedicated_nand_workers', 'enable_dedicated_coordinator')}
+        if early['enable_dedicated_nand_workers'] != '1':
+            values['nand_workers'] = '0'
+            values['nand_worker_cpus'] = ''
+        if early['enable_dedicated_coordinator'] != '1':
+            values['coordinator_cpu'] = '-1'
 
     online = online_cpus()
     old_cpus = parse_cpus(values['cpus'])
@@ -161,12 +169,12 @@ def apply_topology(values, args):
     return values
 
 
-def settings(tree, name, args=None, pattern=False, tr=4000):
+def settings(tree, name, args=None, pattern=False, tr=4000, for_plan=False):
     # Use the exact exported config, including the s6 WQ and valid prefix fixes.
     values = opts.load_section(old.config(tree, branch, pattern))
     values.update(profiles[name], nand_read_ns=str(tr))
     if args is not None:
-        apply_topology(values, args)
+        apply_topology(values, args, for_plan=for_plan)
     require(0 < tr < 2**32, 'nand_read_ns 必须是正整数且小于 2**32')
     require(values.get('valid_bytes') == '268435456',
             's6 固定 valid_bytes=268435456，禁止默认覆盖数据区')
@@ -186,7 +194,7 @@ def plan(args):
         tree = bl.stage(branch, Path(tmp))
         for name in profiles:
             try:
-                cfg = settings(tree, name, args)
+                cfg = settings(tree, name, args, for_plan=True)
             except ValueError as err:
                 print(f'{name} NEEDS_TOPOLOGY: {err}', flush=True)
                 continue

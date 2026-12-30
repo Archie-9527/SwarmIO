@@ -489,6 +489,14 @@ static int __load_configs(struct swarmio_cfg *config)
 		config->cpu_mask = NULL;
 		return -EINVAL;
 	}
+	for_each_cpu(cpu_id, config->cpu_mask) {
+		if (!cpu_online(cpu_id)) {
+			SWARMIO_ERROR("cpus contains offline CPU %u\n", cpu_id);
+			free_cpumask_var(config->cpu_mask);
+			config->cpu_mask = NULL;
+			return -EINVAL;
+		}
+	}
 	if (!alloc_cpumask_var(&config->dispatcher_cpu_mask, GFP_KERNEL) ||
 	    !alloc_cpumask_var(&config->worker_cpu_mask, GFP_KERNEL) ||
 	    !alloc_cpumask_var(&config->nand_cpu_mask, GFP_KERNEL)) {
@@ -603,7 +611,11 @@ void swarmio_show_role_cpus(struct seq_file *out)
 			seq_printf(out, "%s%u", i ? "," : "",
 				   cpumask_nth(i, cfg->nand_cpu_mask));
 	} else {
-		for (i = 0; i < vdev->num_workers_initialized; i++)
+		u32 owners = rftl_event_owner_count(vdev->ns[0].ftl);
+
+		if (owners > vdev->num_workers_initialized)
+			owners = vdev->num_workers_initialized;
+		for (i = 0; i < owners; i++)
 			seq_printf(out, "%s%u", i ? "," : "",
 				   vdev->workers[i].cpu_id);
 	}

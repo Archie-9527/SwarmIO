@@ -1082,6 +1082,13 @@ void swarmio_event_roles_exit(struct nvme_vdev *vdev)
 {
 	unsigned int i;
 
+	if (vdev->ns && vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
+		rftl_event_abort_windows(vdev->ns[0].ftl);
+	/* C is created last, so stop it first. This also releases a coordinator
+	 * that is waiting on owner generations before their tasks are stopped. */
+	if (vdev->coordinator_task)
+		kthread_stop(vdev->coordinator_task);
+	vdev->coordinator_task = NULL;
 	if (vdev->nand_threads) {
 		for (i = 0; i < vdev->num_nand_workers_initialized; i++)
 			if (vdev->nand_threads[i].task)
@@ -1090,7 +1097,4 @@ void swarmio_event_roles_exit(struct nvme_vdev *vdev)
 		vdev->nand_threads = NULL;
 	}
 	vdev->num_nand_workers_initialized = 0;
-	if (vdev->coordinator_task)
-		kthread_stop(vdev->coordinator_task);
-	vdev->coordinator_task = NULL;
 }

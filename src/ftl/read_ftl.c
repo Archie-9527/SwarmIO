@@ -527,6 +527,11 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.direct_commits, s.direct_requests, s.direct_entries,
 		   s.direct_owner_entries, s.direct_retries, s.direct_queue_full,
 		   s.direct_pending_fragments, s.direct_peak_queue);
+	seq_printf(out, "direct_prepare_ns=%llu direct_lock_wait_ns=%llu "
+		   "direct_hold_ns=%llu direct_prepare_calls=%llu "
+		   "direct_lock_calls=%llu\n",
+		   s.direct_prepare_ns, s.direct_lock_wait_ns, s.direct_hold_ns,
+		   s.direct_prepare_calls, s.direct_lock_calls);
 	seq_printf(out, "enable_dedicated_nand_workers=%u nand_workers=%u "
 		   "enable_dedicated_coordinator=%u coordinator_polls=%llu "
 		   "event_owner_threads=%u nand_threads=%u coordinator_threads=%u\n",
@@ -625,6 +630,16 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.window_owner_span_max_ns, s.poll_idle, s.poll_opening,
 		   s.poll_duplicate, s.poll_participated, s.poll_claim,
 		   s.poll_coordinator_wait, s.heap_overflow);
+	seq_printf(out, "lookup_direct_batches=%llu lookup_direct_items=%llu "
+		   "lookup_merge_only_batches=%llu lookup_merge_only_items=%llu "
+		   "lookup_sort_then_merge_batches=%llu "
+		   "lookup_sort_then_merge_items=%llu window_io_completed=%llu "
+		   "window_io_max=%llu\n",
+		   s.lookup_direct_batches, s.lookup_direct_items,
+		   s.lookup_merge_only_batches, s.lookup_merge_only_items,
+		   s.lookup_sort_then_merge_batches,
+		   s.lookup_sort_then_merge_items, s.window_io_completed,
+		   s.window_io_max);
 	seq_printf(out, "data_hits=%llu data_misses=%llu data_evictions=%llu fill_merges=%llu "
 		   "fill_bytes=%llu map_hits=%llu map_misses=%llu map_evictions=%llu map_penalty_ns=%llu "
 		   "dram_read_bytes=%llu dram_write_bytes=%llu dram_wait_ns=%llu dram_busy_ns=%llu\n",

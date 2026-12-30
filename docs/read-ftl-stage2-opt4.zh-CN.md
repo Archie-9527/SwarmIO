@@ -31,7 +31,7 @@
 
 - 删除 `generation_fast_poll` 中未持有 `clock_lock` 就对 `heap[1]`、LOOKUP 头和 pending 链解引用的检查。
 - 快速路径只在标量状态可判定时提前返回；需要判断到期时短暂获取 `clock_lock` 后再检查堆，避免读取正在开窗或入堆的日历。
-- `local_worker_polls` 改为每所有者私有计数，快照归并；不再在每轮共享 cache line 上做原子自增。
+- `local_worker_polls` 改为每所有者私有计数并按 cache line 步长隔离，快照归并；不再在每轮共享 cache line 上做原子自增或共享递增。
 - 新增并发回归：4 个真实轮询线程、持续提交与开窗竞争；新增计数快照/复位断言。
 - 测试：11 项 Read-FTL 测试、7 项稳定性测试通过。
 
@@ -89,7 +89,7 @@
 - 四种 N/C 组合都在事件模型中验证；单所有者 + 独立 C 单独验证。
 - 内核线程创建在事件池和拓扑初始化之后、开始处理请求之前完成；第 k 个 N 或 C 创建失败会逆序 `kthread_stop` 已创建者并清理数组/指针。
 - 绑定 N 使用 `nand_worker_cpus`，C 使用 `coordinator_cpu`，D/W 使用显式列表或旧 `cpus`；显式列表数量、在线情况和互斥由 main 校验，N/C 角色要求由 read_ftl 初始化校验。
-- 暂停/复位沿用 quiesce、开窗排空、stop 屏障：暂停确认数加入 N/C 线程数；线程循环可被 `stop_flag` 和 `kthread_should_stop` 打断；正常卸载在 FTL 销毁前停止新角色线程。
+- 暂停/复位沿用 quiesce、开窗排空、stop 屏障：暂停确认数加入 N/C 线程数；线程循环可被 `stop_flag` 和 `kthread_should_stop` 打断；正常卸载在 FTL 销毁前停止新角色线程。普通暂停/复位在 quiesce 后不再开新窗口，只让已开窗口确认；正常卸载/fault 通过独立 drain 标志允许为已提交的直投/未来事件继续开窗并排空，同时新接纳始终被阻止。
 - `/proc/swarmio/read_ftl` 新增请求/生效 `event_workers`、角色线程数、`role_cpu_map`、`event_owner_cpus` 和角色统计；模块参数回读覆盖 D/W/N/C CPU 列表。
 - DSA 资源约束保持不变：N/C 线程不申请 WQ/描述符，SU/WQ 校验仍走原 `__validate_dsa_params`；8 N 是静态事件 owner，不等同于额外 DSA WQ。
 
@@ -100,7 +100,23 @@
 
 回退：关闭 `enable_dedicated_nand_workers` 和 `enable_dedicated_coordinator`，`nand_workers=0`、`coordinator_cpu=-1` 并清空 N CPU 列表；关闭后回到 W 所有者的原协议。分支级回退为回退 P3 提交。
 
-## 7. P4 决策
+## 7. 诊断覆盖与未完成项
+
+已提供：
+
+- D/直投：`direct_prepare_ns`、`direct_lock_wait_ns`、`direct_hold_ns`、调用次数、提交批次/请求/片段、队列满与重试、当前/峰值队列占用。计时仅在 `event_profile=1` 时采样，关闭时不读这段时钟。
+- N/LOOKUP：所有者 flush 次数；LOOKUP 三类路径 `lookup_direct_*`、`lookup_merge_only_*`、`lookup_sort_then_merge_*` 的批次数和条目数；现有 heap/阶段计时保留。
+- C/窗口：窗口数、每窗口完成 I/O 累计/最大值、等待/归并/发布/回收的现有 profile 计数、窗口开始偏斜和最慢所有者跨度。
+- W：保留原 Worker 的 DMA/CQ、target 等待和阶段采样；没有为 Opt4 改变这些硬件路径的计时语义。
+
+未完整覆盖、不能当作已验收的项：
+
+- D 还没有“每批提交长度直方图、锁等待/持锁的逐窗口最大值、背压原因细分与持续时长”；目前只有累计准备/等待/持锁时间、提交/重试/队列满计数和峰值占用。
+- N 还没有“每代号每所有者输入条数、每窗口工作时长、空窗数、通道偏斜分布”的逐窗口记录；只有所有者跨度和现有逐 Channel 统计。
+- W 的“DMA 在途、等待 target、CQ 重试”逐项累计没有新增专门的 Opt4 计数器；沿用原 Worker/DSA 生命周期和原 profile 路径。
+- 这些缺口不影响本版本的功能对照与开关有效性，但正式性能归因前必须补齐或明确使用现有代理指标，不能把多线程累计时间直接相加推算墙钟。
+
+## 8. P4 决策
 
 P4 的两个建议开关没有实现：
 
@@ -109,7 +125,7 @@ P4 的两个建议开关没有实现：
 
 原因：任务书要求 P0–P3 通过后按服务器测量决定；开发阶段只有离线模型和交接包历史数据，没有用户执行的同机正式 A/B。当前不使用这两个模块参数，不把未实现项伪装为默认关闭的可用功能。后续 Server 测量若显示窗口合并/发布占主导，再以独立提交加入，保留当前完整排序/归并回退路径。
 
-## 8. 配置、工具与服务器命令
+## 9. 配置、工具与服务器命令
 
 - 普通用户构建：`bash s6-opt4/setup.sh test`、`bash s6-opt4/setup.sh build`。
 - 计划：`python3 -B s6-opt4/go.py plan --num-service-units 4 --workers-per-su 1 --dsa-num-devs 1 --dsa-num-grps-per-dev 4 --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 --num-dma-descs-per-worker 30 --dma-batch-size 32 --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 --nand-worker-cpus 16-23 --coordinator-cpu 24`。
@@ -117,7 +133,7 @@ P4 的两个建议开关没有实现：
 - `s6-opt4/go.py` 使用 `git archive HEAD` 构建，独立保存 `load.conf、command.txt、before.txt、after.txt、summary.json、bam.log、kernel.log`，并按普通用户权限落盘。每次正式 bench 前先确认当前 profile 与实际 HEAD。
 - 测试读取 `/proc` 时核对请求/生效 owner 数、角色 CPU 映射、直投队列容量和模块参数列表。
 
-## 9. 变更文件/提交回退
+## 10. 变更文件/提交回退
 
 按阶段提交：
 

@@ -90,7 +90,8 @@ typedef unsigned int u32;
 #define smp_wmb() ((void)0)
 #define SWARMIO_ERROR(...) ((void)0)
 #define SWARMIO_INFO(...) ((void)0)
-#define swarmio_quiesce_io(v) 0
+#define swarmio_quiesce_io(v,d) 0
+#define rftl_event_drain(f,on) ((void)0)
 #define swarmio_resume_io(v) ((void)0)
 #define swarmio_io_fault(v,r) abort()
 #define vdev_delete_sq(s) abort()
@@ -427,12 +428,16 @@ struct swarmio_worker {
     struct dsa_dma_ctx_batch *dma_ctx;
     struct { unsigned short head, tail; } local_queue;
 };
+struct read_ftl;
+struct swarmio_nvme_ns { struct read_ftl *ftl; };
 struct nvme_vdev {
     unsigned int num_service_units_initialized, num_workers_initialized;
     bool paused;
     struct swarmio_dispatcher *dispatchers;
     struct swarmio_worker *workers;
+    struct swarmio_nvme_ns *ns;
 };
+static void rftl_event_drain(struct read_ftl *f, bool on) { (void)f; (void)on; }
 static int swarmio_pause_io(struct nvme_vdev *dev)
 {
     if (pause_error)
@@ -456,19 +461,20 @@ int main(void)
     struct dsa_dma_ctx_batch batch = {0};
     struct swarmio_dispatcher disp = { .dma_ctx = &single };
     struct swarmio_worker worker = { .dma_ctx = &batch, .local_queue = {1, 7} };
+    struct swarmio_nvme_ns ns = {0};
     struct nvme_vdev dev = {
         .num_service_units_initialized = 1, .num_workers_initialized = 1,
-        .dispatchers = &disp, .workers = &worker
+        .dispatchers = &disp, .workers = &worker, .ns = &ns
     };
     pause_error = -ETIMEDOUT;
-    assert(swarmio_quiesce_io(&dev) == -ETIMEDOUT);
+    assert(swarmio_quiesce_io(&dev, true) == -ETIMEDOUT);
     assert(!dev.paused && !single.reset && !batch.reset && worker.local_queue.head == 1);
     pause_error = 0;
     complete_at = -1;
-    assert(swarmio_quiesce_io(&dev) == -ETIMEDOUT);
+    assert(swarmio_quiesce_io(&dev, true) == -ETIMEDOUT);
     assert(!dev.paused && !single.reset && !batch.reset && worker.local_queue.head == 1);
     complete_at = jiffies + 1;
-    assert(swarmio_quiesce_io(&dev) == 0);
+    assert(swarmio_quiesce_io(&dev, true) == 0);
     assert(dev.paused && single.reset && batch.reset && worker.local_queue.head == 7);
 }
 """
@@ -480,20 +486,27 @@ int main(void)
     def test_cpu_quiesce_works_without_dma_declarations(self):
         stubs = r"""
 #include <assert.h>
+#include <stdbool.h>
 #define dma_rmb() ((void)0)
 struct swarmio_worker { struct { unsigned short head, tail; } local_queue; };
+struct read_ftl;
+struct swarmio_nvme_ns { struct read_ftl *ftl; };
 struct nvme_vdev {
     unsigned int num_workers_initialized;
     struct swarmio_worker *workers;
+    struct swarmio_nvme_ns *ns;
 };
 static int swarmio_pause_io(struct nvme_vdev *dev) { return 0; }
+static void rftl_event_drain(struct read_ftl *f, bool on) { (void)f; (void)on; }
 """
         exercise = r"""
 int main(void)
 {
     struct swarmio_worker worker = { .local_queue = {1, 7} };
-    struct nvme_vdev dev = { .num_workers_initialized = 1, .workers = &worker };
-    assert(swarmio_quiesce_io(&dev) == 0);
+    struct swarmio_nvme_ns ns = {0};
+    struct nvme_vdev dev = { .num_workers_initialized = 1, .workers = &worker,
+                             .ns = &ns };
+    assert(swarmio_quiesce_io(&dev, true) == 0);
     assert(worker.local_queue.head == 7);
 }
 """

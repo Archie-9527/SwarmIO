@@ -609,6 +609,7 @@ static void test_lookup_unordered_fallback(void)
 	rftl_destroy(&f);
 	compare_core(&res[10], &res[11], g.num_channels, 0, TRACE_N);
 	assert(res[11].s.lookup_fallback_sorts > 0);
+	assert(res[11].s.lookup_sort_then_merge_batches > 0);
 	assert(!res[10].s.lookup_ordered_appends);
 }
 
@@ -643,6 +644,7 @@ static void test_quiesce_block(void)
 	struct read_ftl f;
 	struct rftl_event_stats s;
 	u64 target[8];
+	u64 extra_target;
 	u32 i;
 
 	o.worker_count = 1;
@@ -652,14 +654,72 @@ static void test_quiesce_block(void)
 		assert(rftl_submit(&f, 0, i, 512, 0, &target[i]));
 	assert(rftl_event_is_local(&f));
 	rftl_event_quiesce(&f, true);
+	assert(!rftl_submit(&f, 0, 8, 512, 0, &extra_target));
 	rftl_poll_worker(&f, 100000000ULL, 0, 1);
 	rftl_event_snapshot(&f, &s);
 	assert(!s.completed && !f.host_reads);
-	rftl_event_quiesce(&f, false);
+	/* Normal unload enables drain: already admitted work completes while new
+	 * admission remains blocked. Admin pause/reset keeps the stricter path. */
+	rftl_event_drain(&f, true);
 	rftl_poll_worker(&f, 100000000ULL, 0, 1);
 	rftl_event_snapshot(&f, &s);
 	assert(s.submitted == 8 && s.completed == 8);
 	assert(!s.pending && !s.active);
+	rftl_event_drain(&f, false);
+	rftl_event_quiesce(&f, false);
+	assert(rftl_submit(&f, 0, 8, 512, 0, &extra_target));
+	rftl_poll_worker(&f, 200000000ULL, 0, 1);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 9 && s.completed == 9 && f.host_reads == 9);
+	assert(!s.pending && !s.active);
+	rftl_destroy(&f);
+}
+
+static void test_quiesce_drain_multi_owner(void)
+{
+	enum { N = 32 };
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	struct mt_ctx ctx[4];
+	pthread_t th[4];
+	atomic_ullong clock = 100000000ULL;
+	u64 targets[N], extra;
+	u32 i;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.generation_fast_poll = true;
+	o.owner_lookup_flush = true;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < N; i++)
+		assert(rftl_submit(&f, i % 4, i, 512, 0, &targets[i]));
+	rftl_event_quiesce(&f, true);
+	assert(!rftl_submit(&f, 0, 1024, 512, 0, &extra));
+	rftl_event_drain(&f, true);
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .clock = &clock };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	wait_completed(&f, N);
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == N && s.completed == N && f.host_reads == N);
+	assert(!s.pending && !s.active);
+	for (i = 0; i < N; i++)
+		assert(targets[i]);
+	rftl_event_drain(&f, false);
+	rftl_event_quiesce(&f, false);
 	rftl_destroy(&f);
 }
 
@@ -896,6 +956,7 @@ static void test_direct_dispatch_parity(void)
 	o.owner_lookup_flush = true;
 	o.direct_channel_dispatch = true;
 	o.dispatcher_count = 4;
+	o.profile_events = true;
 	ctrl_o = o;
 	ctrl_o.direct_channel_dispatch = false;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
@@ -930,6 +991,12 @@ static void test_direct_dispatch_parity(void)
 	assert(res[8].s.direct_entries > N);
 	assert(res[8].s.direct_owner_entries == res[8].s.direct_entries);
 	assert(!res[8].s.direct_pending_fragments);
+	assert(res[8].s.direct_prepare_calls > 0);
+	assert(res[8].s.direct_lock_calls > 0);
+	assert(res[8].s.direct_prepare_ns + res[8].s.direct_lock_wait_ns +
+		       res[8].s.direct_hold_ns > 0);
+	assert(res[8].s.window_io_completed == N);
+	assert(res[8].s.lookup_direct_batches > 0);
 	assert(!res[7].s.direct_commits);
 	rftl_destroy(&f);
 	rftl_destroy(&ctrl);
@@ -1116,6 +1183,44 @@ static void test_direct_reset_drain(void)
 	rftl_destroy(&f);
 }
 
+static void test_direct_quiesce_drain(void)
+{
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u64 targets[16], extra;
+	u32 i;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 1;
+	o.event_batch = true;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 1;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 16; i++)
+		assert(rftl_submit(&f, 0, i, 512, 0, &targets[i]));
+	rftl_event_quiesce(&f, true);
+	assert(!rftl_submit(&f, 0, 100, 512, 0, &extra));
+	rftl_poll_worker(&f, 100000000ULL, 0, 1);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 16 && !s.completed && s.direct_pending_fragments == 16);
+	/* Normal unload draining opens windows/calendars for these committed
+	 * direct entries; admission stays closed. */
+	rftl_event_drain(&f, true);
+	rftl_poll_worker(&f, 100000000ULL, 0, 1);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == 16 && s.completed == 16 && f.host_reads == 16);
+	assert(!s.direct_pending_fragments && !s.pending && !s.active);
+	for (i = 0; i < 16; i++)
+		assert(targets[i]);
+	rftl_event_drain(&f, false);
+	rftl_event_quiesce(&f, false);
+	rftl_destroy(&f);
+}
+
 static void test_direct_validation(void)
 {
 	struct rftl_geometry g = geometry(8);
@@ -1139,6 +1244,20 @@ static void test_direct_validation(void)
 	o.channel_local = false;
 	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
 	assert(rftl_event_init(&f, &o, 0, 0) == -22);
+	rftl_destroy(&f);
+	o = local_staged_options();
+	o.worker_count = 1;
+	o.event_batch = true;
+	o.owner_lookup_flush = true;
+	o.direct_channel_dispatch = true;
+	o.dispatcher_count = 1;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	{
+		u64 target;
+
+		assert(!rftl_submit(&f, 1, 0, 512, 0, &target));
+	}
 	rftl_destroy(&f);
 }
 
@@ -1293,6 +1412,7 @@ int main(void)
 	test_lookup_unordered_fallback();
 	test_heap_capacity();
 	test_quiesce_block();
+	test_quiesce_drain_multi_owner();
 	test_local_multi_windows();
 	test_generation_fast_poll_concurrency();
 	test_poll_accounting();
@@ -1301,6 +1421,7 @@ int main(void)
 	test_direct_four_producers();
 	test_direct_queue_backpressure();
 	test_direct_reset_drain();
+	test_direct_quiesce_drain();
 	test_direct_validation();
 	test_dedicated_roles();
 	puts("event opt2: checks passed");

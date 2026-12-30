@@ -141,7 +141,8 @@ sudo bash scripts/load.sh --unload
 
 ## 6. 拓扑矩阵与限制
 
-- 4D+4W+4N+1C：`local4_opt4_n4_c`，17 核预算（系统/IRQ 另计）。
+- 8 核算法对照：`local4_opt3_all` 是新代码上关闭全部 Opt4 开关的 A；`local4_opt4_owner_flush` 是 B；`local4_opt4_direct` 是 D。A0 的历史基线仍由原 `s6-opt3`/`ad8f5a8` 提供，正式比较以同机新测 A 为准。
+- 4D+4W+4N+1C：`local4_opt4_n4_c`，13 核预算（系统/IRQ 另计）。
 - 4D+4W+8N+1C：`local4_opt4_n8_c`，17 核预算。
 - 8N 归属 8 个 Channel，每个 Channel 一个静态所有者；4N 时每个所有者处理两个 Channel。
 - 扩大 W（W12_4/W12_8）、缩小描述符预算（D15）、固定 N 加 W/W21 都由 `--workers-per-su`、`--num-dma-descs-per-worker` 和 profile 组合；X25 需要 `--dsa-num-devs 2 --num-service-units 8 --workers-per-su 1`，若机器没有第二台可用 DSA 则跳过，不要伪造 DSA 数量。

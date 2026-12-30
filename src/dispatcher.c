@@ -43,6 +43,7 @@ void swarmio_io_fault(struct nvme_vdev *vdev, int error)
 void swarmio_resume_io(struct nvme_vdev *vdev)
 {
 	smp_store_release(&vdev->stop_flag, 0);
+	rftl_event_drain(vdev->ns[0].ftl, false);
 	rftl_event_quiesce(vdev->ns[0].ftl, false);
 	wake_up_all(&vdev->wait_queue);
 }
@@ -84,8 +85,8 @@ int swarmio_pause_io(struct nvme_vdev *vdev)
 			       timeout))
 		return 0;
 
-	swarmio_resume_io(vdev);
 timed_out:
+	swarmio_resume_io(vdev);
 	SWARMIO_ERROR("timed out pausing I/O threads (%d/%u)\n",
 		      atomic_read(&vdev->num_waiting), expected);
 	return -ETIMEDOUT;
@@ -126,13 +127,19 @@ static bool swarmio_dma_idle(struct nvme_vdev *vdev)
 #endif
 
 /// @brief 先确认所有已提交 DMA 完成，再清理旧 I/O。成功时保持暂停。
-static int swarmio_quiesce_io(struct nvme_vdev *vdev)
+static int swarmio_quiesce_io(struct nvme_vdev *vdev, bool drain)
 {
 #ifdef CONFIG_SWARMIO_DSA
 	unsigned long deadline;
 #endif
 	unsigned int i;
-	int ret = swarmio_pause_io(vdev);
+	int ret;
+
+	/* Unload/fault may open windows for already committed work while
+	 * admission is blocked. Controller reset uses the strict quiesce path:
+	 * only an already open window finishes, then reset cancels the rest. */
+	rftl_event_drain(vdev->ns[0].ftl, drain);
+	ret = swarmio_pause_io(vdev);
 
 	if (ret)
 		return ret;
@@ -236,7 +243,7 @@ static void swarmio_handle_io_fault(struct nvme_vdev *vdev)
 
 	vdev->bar->csts.cfs = 1;
 	vdev->fault_drain_attempted = true;
-	ret = swarmio_quiesce_io(vdev);
+	ret = swarmio_quiesce_io(vdev, true);
 	if (ret)
 		return;
 
@@ -251,7 +258,7 @@ static void swarmio_handle_unload(struct nvme_vdev *vdev)
 
 	if (READ_ONCE(vdev->unload_prepared))
 		goto done;
-	ret = swarmio_quiesce_io(vdev);
+	ret = swarmio_quiesce_io(vdev, true);
 	if (ret) {
 		swarmio_io_fault(vdev, ret);
 		vdev->bar->csts.cfs = 1;
@@ -383,7 +390,7 @@ bool swarmio_proc_bars(struct swarmio_dispatcher *dispatcher)
 			if (queue) {
 				struct swarmio_dispatcher *disp;
 				unsigned int qid;
-				int ret = swarmio_quiesce_io(vdev);
+				int ret = swarmio_quiesce_io(vdev, false);
 
 				if (ret) {
 					swarmio_io_fault(vdev, ret);

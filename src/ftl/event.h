@@ -110,6 +110,13 @@ struct rftl_event_stats {
 	u64 direct_owner_entries, direct_retries, direct_queue_full;
 	u64 direct_pending_fragments, direct_peak_queue;
 	u64 coordinator_polls;
+	/* Opt4 diagnostic counters. Timers are sampled only with event_profile. */
+	u64 direct_prepare_ns, direct_lock_wait_ns, direct_hold_ns;
+	u64 direct_prepare_calls, direct_lock_calls;
+	u64 lookup_direct_batches, lookup_direct_items;
+	u64 lookup_merge_only_batches, lookup_merge_only_items;
+	u64 lookup_sort_then_merge_batches, lookup_sort_then_merge_items;
+	u64 window_io_completed, window_io_max;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -131,9 +138,12 @@ void rftl_coordinator_poll(struct read_ftl *ftl, u64 now);
 bool rftl_event_uses_dedicated_nand(const struct read_ftl *ftl);
 bool rftl_event_uses_dedicated_coordinator(const struct read_ftl *ftl);
 u32 rftl_event_nand_workers(const struct read_ftl *ftl);
+u32 rftl_event_owner_count(const struct read_ftl *ftl);
 /* Control-plane pause/fault cooperation: stop opening new windows, let an
  * already open generation finish, and allow paused Workers to participate. */
 void rftl_event_quiesce(struct read_ftl *ftl, bool on);
+void rftl_event_abort_windows(struct read_ftl *ftl);
+void rftl_event_drain(struct read_ftl *ftl, bool on);
 bool rftl_event_is_local(const struct read_ftl *ftl);
 bool rftl_event_local_quiesced(const struct read_ftl *ftl);
 void rftl_barrier_locked(struct read_ftl *ftl);
