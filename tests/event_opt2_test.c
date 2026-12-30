@@ -732,6 +732,89 @@ static void test_local_multi_windows(void)
 	rftl_destroy(&ctrl);
 }
 
+/* P0 regression: the optimistic idle path must not read mutable calendars.
+ * Several real polling threads race window opens, heap updates and closures
+ * while submissions continuously arrive. */
+static void test_generation_fast_poll_concurrency(void)
+{
+	enum { ROUNDS = 64, BATCH = 32 };
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct mt_ctx ctx[4];
+	struct rftl_event_stats s;
+	pthread_t th[4];
+	atomic_ullong shared_now = 0;
+	u64 target[ROUNDS * BATCH];
+	u32 i, r, j, n = 0;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.generation_fast_poll = true;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .shared_now = &shared_now };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	for (r = 0; r < ROUNDS; r++) {
+		for (j = 0; j < BATCH; j++) {
+			atomic_store_explicit(&shared_now,
+					      (u64)(r + 1) * 10000000ULL,
+					      memory_order_release);
+			assert(rftl_submit(&f, j % 4, (r * BATCH + j) % 32768,
+					   512, (u64)r * 5000000ULL + j,
+					   &target[n++]));
+		}
+		/* A window may open while the batch is still arriving and clamp
+		 * a late lookup to that window's deadline. Advance beyond the
+		 * resulting NAND/PCIe tail so this wait can observe the drain. */
+		atomic_store_explicit(&shared_now,
+				      (u64)(r + 1) * 10000000ULL + 10000000ULL,
+				      memory_order_release);
+		wait_completed(&f, n);
+	}
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	rftl_event_snapshot(&f, &s);
+	assert(s.submitted == n && s.completed == n && f.host_reads == n);
+	assert(!s.pending && !s.active);
+	assert(s.local_worker_polls > 0);
+	assert(!s.heap_overflow);
+	rftl_destroy(&f);
+}
+
+static void test_poll_accounting(void)
+{
+	struct rftl_geometry g = geometry(4);
+	struct rftl_options o = local_staged_options();
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	u32 i;
+
+	o.worker_count = 4;
+	o.generation_fast_poll = true;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < 7; i++)
+		rftl_poll_worker(&f, 100000000ULL, i % 3, 4);
+	for (i = 0; i < 5; i++)
+		rftl_poll_worker(&f, 100000000ULL, 3, 4);
+	rftl_event_snapshot(&f, &s);
+	assert(s.local_worker_polls == 12);
+	rftl_reset(&f);
+	rftl_event_snapshot(&f, &s);
+	assert(s.local_worker_polls == 0);
+	rftl_destroy(&f);
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -748,6 +831,8 @@ int main(void)
 	test_heap_capacity();
 	test_quiesce_block();
 	test_local_multi_windows();
+	test_generation_fast_poll_concurrency();
+	test_poll_accounting();
 	puts("event opt2: checks passed");
 	return 0;
 }

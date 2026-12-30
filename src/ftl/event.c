@@ -171,6 +171,9 @@ struct rftl_engine {
 	struct event_host *done, *done_tail, *returned, *returned_tail;
 	struct event_host *comp_head, *comp_tail;
 	u64 *worker_start_ns, *worker_end_ns;
+	/* Per-owner counters avoid a shared cache line in the polling loop.
+	 * Snapshot sums them only while userspace/kernel readers need a report. */
+	u64 *worker_polls;
 	u32 credits, released, help_hint, resume_credits;
 	bool paused, quiescing;
 	u32 epoch;
@@ -305,6 +308,8 @@ void rftl_event_reset(struct read_ftl *f)
 	e->window_time = 0;
 	if (e->worker_generation)
 		memset(e->worker_generation, 0, e->o.worker_count * sizeof(u32));
+	if (e->worker_polls)
+		memset(e->worker_polls, 0, e->o.worker_count * sizeof(u64));
 	if (e->worker_start_ns)
 		memset(e->worker_start_ns, 0, e->o.worker_count * sizeof(u64));
 	if (e->worker_end_ns)
@@ -422,8 +427,10 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 					      sizeof(*e->worker_start_ns), GFP_KERNEL);
 		e->worker_end_ns = kvcalloc(e->o.worker_count,
 					    sizeof(*e->worker_end_ns), GFP_KERNEL);
+		e->worker_polls = kvcalloc(e->o.worker_count,
+					   sizeof(*e->worker_polls), GFP_KERNEL);
 		if (!e->worker_generation || !e->worker_start_ns ||
-		    !e->worker_end_ns) {
+		    !e->worker_end_ns || !e->worker_polls) {
 			err = -ENOMEM;
 			goto fail;
 		}
@@ -475,6 +482,7 @@ fail:
 	kvfree(e->worker_generation);
 	kvfree(e->worker_start_ns);
 	kvfree(e->worker_end_ns);
+	kvfree(e->worker_polls);
 	kvfree(e);
 	return err;
 }
@@ -496,6 +504,7 @@ void rftl_event_destroy(struct read_ftl *f)
 	kvfree(e->worker_generation);
 	kvfree(e->worker_start_ns);
 	kvfree(e->worker_end_ns);
+	kvfree(e->worker_polls);
 	kvfree(e);
 	f->engine = NULL;
 }
@@ -538,6 +547,9 @@ void rftl_event_snapshot(struct read_ftl *f, struct rftl_event_stats *out)
 	}
 	spin_lock(&e->admission_lock);
 	*out = e->stats;
+	if (e->worker_polls)
+		for (i = 0; i < e->o.worker_count; i++)
+			out->local_worker_polls += READ_ONCE(e->worker_polls[i]);
 	h = e->incoming;
 	tail = e->incoming_tail;
 	spin_unlock(&e->admission_lock);
@@ -2576,6 +2588,7 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 	}
 	if (worker >= e->o.worker_count || !workers)
 		return;
+	WRITE_ONCE(e->worker_polls[worker], e->worker_polls[worker] + 1);
 	if (e->o.worker_count == 1) {
 		if (READ_ONCE(e->quiescing))
 			return;
@@ -2589,7 +2602,6 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		spin_unlock(&e->clock_lock);
 		return;
 	}
-	__atomic_add_fetch(&e->stats.local_worker_polls, 1, __ATOMIC_RELAXED);
 	if (e->o.generation_fast_poll) {
 		if (smp_load_acquire(&e->window_active)) {
 			u32 gen = smp_load_acquire(&e->window_generation);
@@ -2608,18 +2620,22 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		} else if (READ_ONCE(e->quiescing)) {
 			return;
 		} else if (!READ_ONCE(e->incoming)) {
-			bool due = local_any_due(f, now);
+			/* Calendar contents are mutable until clock_lock is held.
+			 * Never dereference heaps from this optimistic path. */
+			if (spin_trylock(&e->clock_lock)) {
+				bool idle = !smp_load_acquire(&e->window_active) &&
+					    !smp_load_acquire(&e->local_coordinating) &&
+					    !READ_ONCE(e->quiescing) &&
+					    !READ_ONCE(e->incoming) &&
+					    !local_any_due(f, now);
 
-			/* The window can open while the heaps are being read.
-			 * Only take the lock-free idle return if the state stayed
-			 * idle through the read; otherwise use the full path. */
-			if (!smp_load_acquire(&e->window_active) &&
-			    !smp_load_acquire(&e->local_coordinating) &&
-			    !READ_ONCE(e->incoming) && !due) {
-				if (unlikely(e->o.profile_events))
-					__atomic_add_fetch(&e->stats.poll_idle, 1,
-							   __ATOMIC_RELAXED);
-				return;
+				spin_unlock(&e->clock_lock);
+				if (idle) {
+					if (unlikely(e->o.profile_events))
+						__atomic_add_fetch(&e->stats.poll_idle, 1,
+								   __ATOMIC_RELAXED);
+					return;
+				}
 			}
 		}
 	}
