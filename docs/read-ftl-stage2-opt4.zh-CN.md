@@ -128,7 +128,7 @@ P4 的两个建议开关没有实现：
 ## 9. 配置、工具与服务器命令
 
 - 普通用户构建：`bash s6-opt4/setup.sh test`、`bash s6-opt4/setup.sh build`。
-- 计划：`python3 -B s6-opt4/go.py plan --num-service-units 4 --workers-per-su 1 --dsa-num-devs 1 --dsa-num-grps-per-dev 4 --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 --num-dma-descs-per-worker 30 --dma-batch-size 32 --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 --nand-worker-cpus 16-23 --coordinator-cpu 24`。
+- 计划（当前单 DSA / NUMA 0 示例，CPU `0-19,40-59` 为 NUMA 0，角色只用物理核 `1-17`）：`python3 -B s6-opt4/go.py plan --num-service-units 4 --workers-per-su 1 --dsa-num-devs 1 --dsa-num-grps-per-dev 4 --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 --num-dma-descs-per-worker 30 --dma-batch-size 32 --dispatcher-cpus 1-4 --dma-worker-cpus 5-8 --nand-worker-cpus 9-16 --coordinator-cpu 17`。
 - 加载、绑定、冒烟、正式测量、诊断和排空的完整可复制命令见 `s6-opt4/README.md`。
 - `s6-opt4/go.py` 使用 `git archive HEAD` 构建，独立保存 `load.conf、command.txt、before.txt、after.txt、summary.json、bam.log、kernel.log`，并按普通用户权限落盘。每次正式 bench 前先确认当前 profile 与实际 HEAD。
 - 测试读取 `/proc` 时核对请求/生效 owner 数、角色 CPU 映射、直投队列容量和模块参数列表。

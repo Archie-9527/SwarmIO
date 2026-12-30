@@ -2,7 +2,7 @@
 
 本目录是 `v2-readftl-stage2-opt4` 的独立构建、拓扑校验、加载、冒烟、正式测量和排空入口。它不修改驱动、不写测试数据、不自动绑定设备；所有硬件动作都需要用户显式执行。构建始终使用 `git archive HEAD`，未提交代码不会进入模块。
 
-基准提交固定为 `ad8f5a8ca2f1d72b3eda8fe0d3515fe2d12b8582`。旧 `s6-opt3/` 保留，不被本工具覆盖。CPU 编号只是示例，必须按运行机器的 `lscpu -e` 结果替换。
+基准提交固定为 `ad8f5a8ca2f1d72b3eda8fe0d3515fe2d12b8582`。旧 `s6-opt3/` 保留，不被本工具覆盖。当前单 DSA 服务器 NUMA 0 的 CPU 为 `0-19,40-59`，其中 `40-59` 是 `0-19` 的 SMT 同胞。下面固定每物理核只用一次，角色使用 `1-17`，避开 CPU0、18-19 及其同胞 `40-59`；若实测拓扑变化，按 `lscpu -e` 调整。
 
 ## 1. 普通用户构建和离线测试
 
@@ -40,11 +40,11 @@ python3 -B s6-opt4/go.py plan \
   --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 \
   --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 \
   --num-dma-descs-per-worker 30 --dma-batch-size 32 \
-  --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 \
-  --nand-worker-cpus 16-23 --coordinator-cpu 24
+  --dispatcher-cpus 1-4 --dma-worker-cpus 5-8 \
+  --nand-worker-cpus 9-16 --coordinator-cpu 17
 ```
 
-4D + 4W + 4N + 1C 只需把 `--nand-worker-cpus` 改成 4 个核，例如 `16-19`、`--coordinator-cpu 20`。如果角色使用其他 CPU，替换这些参数。
+4D + 4W + 4N + 1C 只需把 `--nand-worker-cpus` 改成 `9-12`、`--coordinator-cpu 13`；D/W 仍是 `1-4`/`5-8`。
 
 `plan` 逐 profile 打印 `roles=D+W+N+C`、CPU 列表、DSA 设备数、每组 WQ/优先级、每设备总深度、句柄/池/有效区、直投队列数和回读键。没有提供某 profile 必需的 CPU 列表时，该行打印 `NEEDS_TOPOLOGY` 并继续检查其他 profile，不会操作设备。
 
@@ -59,8 +59,8 @@ sudo python3 -B s6-opt4/go.py load local4_opt4_n8_c \
   --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 \
   --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 \
   --num-dma-descs-per-worker 30 --dma-batch-size 32 \
-  --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 \
-  --nand-worker-cpus 16-23 --coordinator-cpu 24
+  --dispatcher-cpus 1-4 --dma-worker-cpus 5-8 \
+  --nand-worker-cpus 9-16 --coordinator-cpu 17
 ```
 
 4D + 4W + 4N + 1C：
@@ -72,15 +72,15 @@ sudo python3 -B s6-opt4/go.py load local4_opt4_n4_c \
   --dsa-num-wqs-per-grp 2 --dsa-num-engs-per-grp 1 \
   --dsa-wq-sizes 2,30 --dsa-wq-priorities 1,15 \
   --num-dma-descs-per-worker 30 --dma-batch-size 32 \
-  --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 \
-  --nand-worker-cpus 16-19 --coordinator-cpu 20
+  --dispatcher-cpus 1-4 --dma-worker-cpus 5-8 \
+  --nand-worker-cpus 9-12 --coordinator-cpu 13
 ```
 
 8 核算法对照（A/B/D 均 4D + 4W，无独立 N/C）可直接使用旧 `cpus` 分配，或同时提供 D/W 列表：
 
 ```bash
 sudo python3 -B s6-opt4/go.py load local4_opt4_direct \
-  --dispatcher-cpus 8-11 --dma-worker-cpus 12-15
+  --dispatcher-cpus 1-4 --dma-worker-cpus 5-8
 ```
 
 加载后会逐项读取 `/proc/swarmio/read_ftl`，核对：
@@ -124,8 +124,8 @@ sudo python3 -B s6-opt4/go.py bench --out ~/swarmio-opt4-results
 sudo python3 -B s6-opt4/go.py load local4_opt4_n8_c \
   --measure-runtime --profile-events \
   --num-service-units 4 --workers-per-su 1 \
-  --dispatcher-cpus 8-11 --dma-worker-cpus 12-15 \
-  --nand-worker-cpus 16-23 --coordinator-cpu 24
+  --dispatcher-cpus 1-4 --dma-worker-cpus 5-8 \
+  --nand-worker-cpus 9-16 --coordinator-cpu 17
 ```
 
 ## 5. 排空和卸载

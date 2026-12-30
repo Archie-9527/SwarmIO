@@ -288,8 +288,11 @@ class LoadTests(unittest.TestCase):
         config = configparser.ConfigParser(interpolation=None)
         config.read(ROOT / 'configs/read-ftl-opt4-4d4w8n1c.conf')
         values = dict(config['load'])
-        self.assertEqual(values['dispatcher_cpus'], '8-11')
-        self.assertEqual(values['nand_worker_cpus'], '16-23')
+        self.assertEqual(values['cpus'], '0-19,40-59')
+        self.assertEqual(values['dispatcher_cpus'], '1-4')
+        self.assertEqual(values['dma_worker_cpus'], '5-8')
+        self.assertEqual(values['nand_worker_cpus'], '9-16')
+        self.assertEqual(values['coordinator_cpu'], '17')
         module.validate(values, 128)
         values.update(num_service_units='8', num_workers_per_service_unit='1',
                       dsa_num_devs='2', dsa_num_grps_per_dev='4',
