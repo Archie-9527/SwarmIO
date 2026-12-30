@@ -110,6 +110,7 @@ int main(void) {
     assert(strstr(out.buf, "enable_pcie_batch=0 event_pcie_batch_size=32 event_profile=0"));
     assert(strstr(out.buf, "completion_mode=shared_sort bulk_reclaim=0 lookup_ordered_append=0"));
     assert(strstr(out.buf, "generation_fast_poll=0 pcie_cross_ready_batch=0"));
+    assert(strstr(out.buf, "enable_owner_lookup_flush=0 lookup_owner_flushes=0"));
     assert(strstr(out.buf, "completion_lock_calls="));
     assert(strstr(out.buf, "heap_overflow=0"));
     assert(strstr(out.buf, "timestamps="));
@@ -295,13 +296,15 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual(load["preload"], "existing")
                 self.assertEqual(load["dsa_wq_sizes"], "2,30")
                 groups[path.stem] = load
-            self.assertEqual(len(groups), 35)
+            self.assertEqual(len(groups), 36)
             for a, b, key in [
                 ("legacy", "event", "ftl_timing_engine"),
                 ("event", "ready", "channel_schedule_policy"),
                 ("ready", "backfill", "enable_channel_backfill"),
                 ("slots", "pipeline", "enable_nand_pipeline"),
                 ("event", "data", "enable_dram_cache"),
+                ("local4_opt3_all", "local4_opt4_owner_flush",
+                 "enable_owner_lookup_flush"),
                 ("data", "both", "enable_l2p_cache"),
                 ("mapping", "both", "enable_dram_cache"),
                 ("both", "fill_merge", "enable_dram_fill_merge"),

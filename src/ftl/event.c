@@ -384,6 +384,7 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 				       o->bulk_reclaim || o->lookup_ordered_append ||
 				       o->local_accounting || o->generation_fast_poll ||
 				       o->pcie_cross_ready_batch ||
+				       o->owner_lookup_flush ||
 				       o->completion_mode != RFTL_COMPLETION_SHARED_SORT ?
 			       -EINVAL :
 			       0;
@@ -397,6 +398,9 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 	    (o->enable_dram_cache || o->enable_l2p_cache || o->enable_dram_fill_merge ||
 	     o->enable_dram_timing || o->enable_dram_contention ||
 	     o->event_pool_entries < f->g.num_channels || o->worker_count > 64))
+		return -EINVAL;
+	if (o->owner_lookup_flush &&
+	    (!o->channel_local || !o->event_batch || !o->event_driven))
 		return -EINVAL;
 	if ((u32)o->completion_mode > RFTL_COMPLETION_PRIVATE_MERGE ||
 	    (!o->channel_local &&
@@ -617,6 +621,7 @@ void rftl_event_snapshot(struct read_ftl *f, struct rftl_event_stats *out)
 			out->lookup_sort_comparisons += ls->lookup_sort_comparisons;
 			out->lookup_ordered_appends += ls->lookup_ordered_appends;
 			out->lookup_fallback_sorts += ls->lookup_fallback_sorts;
+			out->lookup_owner_flushes += ls->lookup_owner_flushes;
 			out->ppa_lookups += ls->ppa_lookups;
 			out->heap_overflow += ls->heap_overflow;
 			spin_unlock(&f->channels[i].lock);
@@ -1902,6 +1907,8 @@ static void flush_all_lookups(struct rftl_engine *e)
 {
 	if (!e->o.event_batch)
 		return;
+	if (e->o.owner_lookup_flush)
+		return;
 	if (!e->o.channel_local) {
 		flush_lookup_batch(e, &e->calendar);
 		return;
@@ -2062,7 +2069,10 @@ static void local_admit_locked(struct read_ftl *f)
 		admit(f, h);
 		h = next;
 	}
-	flush_all_lookups(e);
+	/* With owner_lookup_flush the Channel owners build and merge their
+	 * own pending LOOKUP lists after admission. */
+	if (!e->o.owner_lookup_flush)
+		flush_all_lookups(e);
 	profile_done(e, start, &e->stats.profile_admit_ns,
 		     &e->stats.profile_admit_calls);
 }
@@ -2077,6 +2087,13 @@ static void local_process_channel(struct read_ftl *f, u32 channel, u64 limit)
 	struct event_clock *c = &e->clocks[channel];
 	u64 next;
 
+	if (e->o.owner_lookup_flush) {
+		/* Pending LOOKUP entries are part of this owner's next due
+		 * timestamp. Build the batch only after the window cut, so no
+		 * other core touches this Channel's list. */
+		c->stats->lookup_owner_flushes++;
+		flush_lookup_batch(e, c);
+	}
 	while ((next = clock_next_time(c)) <= limit) {
 		c->time = next;
 		c->stats->timestamps++;
@@ -2397,7 +2414,11 @@ static bool local_any_due(const struct read_ftl *f, u64 now)
 	u32 i;
 
 	for (i = 0; i < e->channels; i++)
-		if (clock_next_time(&e->clocks[i]) <= now)
+		if (e->o.owner_lookup_flush &&
+		    e->clocks[i].pending_head &&
+		    e->clocks[i].pending_head->when <= now)
+			return true;
+		else if (clock_next_time(&e->clocks[i]) <= now)
 			return true;
 	return false;
 }

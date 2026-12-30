@@ -97,6 +97,7 @@ module_param_named(lookup_ordered_append, options.lookup_ordered_append, bool, 0
 module_param_named(local_accounting, options.local_accounting, bool, 0444);
 module_param_named(generation_fast_poll, options.generation_fast_poll, bool, 0444);
 module_param_named(pcie_cross_ready_batch, options.pcie_cross_ready_batch, bool, 0444);
+module_param_named(enable_owner_lookup_flush, options.owner_lookup_flush, bool, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -440,6 +441,8 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   completion_mode, o->bulk_reclaim, o->lookup_ordered_append,
 		   o->local_accounting, o->generation_fast_poll,
 		   o->pcie_cross_ready_batch);
+	seq_printf(out, "enable_owner_lookup_flush=%u lookup_owner_flushes=%llu\n",
+		   o->owner_lookup_flush, s.lookup_owner_flushes);
 	if (o->channel_local) {
 		u32 ch;
 

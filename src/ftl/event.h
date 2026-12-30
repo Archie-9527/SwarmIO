@@ -20,6 +20,8 @@ struct rftl_options {
 	/* Opt3 audit follow-ups. */
 	bool bulk_reclaim, lookup_ordered_append, local_accounting;
 	bool generation_fast_poll, pcie_cross_ready_batch;
+	/* Opt4: move per-Channel LOOKUP batch construction to its owner. */
+	bool owner_lookup_flush;
 	enum rftl_completion_mode completion_mode;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
@@ -94,6 +96,8 @@ struct rftl_event_stats {
 	u64 poll_idle, poll_opening, poll_duplicate, poll_participated;
 	u64 poll_claim, poll_coordinator_wait;
 	u64 heap_overflow;
+	/* Opt4 owner-side LOOKUP construction and direct dispatch accounting. */
+	u64 lookup_owner_flushes;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,

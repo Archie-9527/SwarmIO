@@ -815,6 +815,70 @@ static void test_poll_accounting(void)
 	rftl_destroy(&f);
 }
 
+static void test_owner_lookup_flush(void)
+{
+	enum { N = 64 };
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options o = local_staged_options();
+	struct rftl_options ctrl_o;
+	struct read_ftl f, ctrl;
+	struct mt_ctx ctx[4];
+	struct rftl_event_stats s;
+	pthread_t th[4];
+	atomic_ullong shared_now = 0;
+	u64 targets[N];
+	u32 i;
+
+	o.event_pool_entries = 8192;
+	o.worker_count = 4;
+	o.event_batch = true;
+	o.lookup_ordered_append = true;
+	o.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	o.generation_fast_poll = true;
+	o.owner_lookup_flush = true;
+	ctrl_o = o;
+	ctrl_o.owner_lookup_flush = false;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &o, 0, 0));
+	for (i = 0; i < N; i++)
+		assert(rftl_submit(&f, i % 4, i, 512, 10000000ULL,
+				   &targets[i]));
+	for (i = 0; i < 4; i++) {
+		ctx[i] = (struct mt_ctx){ .f = &f, .id = i, .workers = 4,
+					  .shared_now = &shared_now };
+		atomic_init(&ctx[i].stop, 0);
+		assert(!pthread_create(&th[i], NULL, poll_worker, &ctx[i]));
+	}
+	/* Let a window open and leave its future LOOKUP entries in the owner's
+	 * pending list. No new submission follows: the pending timestamp alone
+	 * must make the next window eligible. */
+	for (i = 0; i < 100; i++)
+		sched_yield();
+	atomic_store_explicit(&shared_now, 20000000ULL, memory_order_release);
+	wait_completed(&f, N);
+	for (i = 0; i < 4; i++)
+		atomic_store_explicit(&ctx[i].stop, 1, memory_order_relaxed);
+	for (i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+	copy_result(&f, &res[10]);
+	rftl_event_snapshot(&f, &s);
+	assert(s.lookup_owner_flushes > 0);
+	assert(s.submitted == N && s.completed == N && !s.pending && !s.active);
+	rftl_destroy(&f);
+
+	assert(!rftl_init(&ctrl, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&ctrl, &ctrl_o, 0, 0));
+	for (i = 0; i < N; i++)
+		assert(rftl_submit(&ctrl, i % 4, i, 512, 10000000ULL,
+				   &targets[i]));
+	rftl_advance(&ctrl, 20000000ULL);
+	copy_result(&ctrl, &res[11]);
+	assert_drained(&ctrl, &res[11], N);
+	compare_core(&res[11], &res[10], g.num_channels, 0, N);
+	assert(!res[11].s.lookup_owner_flushes);
+	rftl_destroy(&ctrl);
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -833,6 +897,7 @@ int main(void)
 	test_local_multi_windows();
 	test_generation_fast_poll_concurrency();
 	test_poll_accounting();
+	test_owner_lookup_flush();
 	puts("event opt2: checks passed");
 	return 0;
 }

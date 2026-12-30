@@ -20,7 +20,8 @@ def variants():
                 event_pcie_batch_size="32", event_profile="0",
                 completion_mode="shared_sort", bulk_reclaim="0",
                 lookup_ordered_append="0", local_accounting="0",
-                generation_fast_poll="0", pcie_cross_ready_batch="0")
+                generation_fast_poll="0", pcie_cross_ready_batch="0",
+                enable_owner_lookup_flush="0")
     ready = dict(channel_schedule_policy="ready_first")
     backfill = dict(ready, enable_channel_backfill="1")
     slots = dict(page_buffer_slots="2")
@@ -47,6 +48,7 @@ def variants():
     local_accounting = dict(local_accounting="1")
     fast_poll = dict(generation_fast_poll="1")
     pcie_cross = dict(pcie_cross_ready_batch="1")
+    owner_flush = dict(enable_owner_lookup_flush="1")
     groups = {
         "legacy": dict(ftl_timing_engine="legacy"), "event": {},
         "ready": ready, "backfill": backfill, "slots": slots, "pipeline": pipeline,
@@ -72,6 +74,10 @@ def variants():
         "local4_opt3_all": {**local4_all, **private_merge, **bulk_reclaim,
                             **lookup_ordered, **local_accounting, **fast_poll,
                             **pcie_cross},
+        "local4_opt4_owner_flush": {**local4_all, **private_merge,
+                                    **bulk_reclaim, **lookup_ordered,
+                                    **local_accounting, **fast_poll,
+                                    **pcie_cross, **owner_flush},
     }
     for name, changes in groups.items():
         yield name, {**base, **changes}
