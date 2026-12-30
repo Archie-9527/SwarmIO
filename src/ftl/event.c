@@ -2420,7 +2420,7 @@ static void local_worker_participate(struct read_ftl *f, u64 now, u32 worker, u3
 	spin_lock(&e->local_lock);
 	if (e->window_generation == generation &&
 	    e->worker_generation[worker] != generation) {
-		e->worker_generation[worker] = generation;
+		smp_store_release(&e->worker_generation[worker], generation);
 		if (e->window_pending)
 			e->window_pending--;
 	}
@@ -2438,7 +2438,7 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 	local_admit_locked(f);
 	spin_lock(&e->local_lock);
 	if (READ_ONCE(e->quiescing)) {
-		e->local_coordinating = false;
+		smp_store_release(&e->local_coordinating, false);
 		spin_unlock(&e->local_lock);
 		spin_unlock(&e->clock_lock);
 		return;
@@ -2456,9 +2456,21 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 	for (;;) {
 		u32 pending;
 
-		spin_lock(&e->local_lock);
-		pending = e->window_pending;
-		spin_unlock(&e->local_lock);
+		if (e->o.generation_fast_poll) {
+			u32 i;
+
+			pending = 0;
+			for (i = 0; i < e->o.worker_count; i++)
+				if (smp_load_acquire(&e->worker_generation[i]) !=
+				    generation) {
+					pending = 1;
+					break;
+				}
+		} else {
+			spin_lock(&e->local_lock);
+			pending = e->window_pending;
+			spin_unlock(&e->local_lock);
+		}
 		if (!pending)
 			break;
 		if (unlikely(e->o.profile_events))
@@ -2514,7 +2526,7 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 	}
 	spin_lock(&e->local_lock);
 	smp_store_release(&e->window_active, false);
-	e->local_coordinating = false;
+	smp_store_release(&e->local_coordinating, false);
 	spin_unlock(&e->local_lock);
 	spin_unlock(&e->clock_lock);
 }
@@ -2578,14 +2590,37 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		return;
 	}
 	__atomic_add_fetch(&e->stats.local_worker_polls, 1, __ATOMIC_RELAXED);
-	if (e->o.generation_fast_poll && smp_load_acquire(&e->window_active)) {
-		u32 gen = smp_load_acquire(&e->window_generation);
+	if (e->o.generation_fast_poll) {
+		if (smp_load_acquire(&e->window_active)) {
+			u32 gen = smp_load_acquire(&e->window_generation);
 
-		if (e->worker_generation[worker] == gen) {
+			if (smp_load_acquire(&e->worker_generation[worker]) == gen) {
+				if (unlikely(e->o.profile_events))
+					__atomic_add_fetch(&e->stats.poll_duplicate, 1,
+							   __ATOMIC_RELAXED);
+				return;
+			}
+		} else if (smp_load_acquire(&e->local_coordinating)) {
 			if (unlikely(e->o.profile_events))
-				__atomic_add_fetch(&e->stats.poll_duplicate, 1,
+				__atomic_add_fetch(&e->stats.poll_opening, 1,
 						   __ATOMIC_RELAXED);
 			return;
+		} else if (READ_ONCE(e->quiescing)) {
+			return;
+		} else if (!READ_ONCE(e->incoming)) {
+			bool due = local_any_due(f, now);
+
+			/* The window can open while the heaps are being read.
+			 * Only take the lock-free idle return if the state stayed
+			 * idle through the read; otherwise use the full path. */
+			if (!smp_load_acquire(&e->window_active) &&
+			    !smp_load_acquire(&e->local_coordinating) &&
+			    !READ_ONCE(e->incoming) && !due) {
+				if (unlikely(e->o.profile_events))
+					__atomic_add_fetch(&e->stats.poll_idle, 1,
+							   __ATOMIC_RELAXED);
+				return;
+			}
 		}
 	}
 	{
@@ -2596,13 +2631,14 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		if (!e->window_active && !e->local_coordinating &&
 		    !READ_ONCE(e->quiescing)) {
 			if (READ_ONCE(e->incoming) || local_any_due(f, now)) {
-				e->local_coordinating = true;
+				smp_store_release(&e->local_coordinating, true);
 				claim = true;
 			}
 		}
 		generation = e->window_generation;
 		active = e->window_active;
-		done = active && e->worker_generation[worker] == generation;
+		done = active &&
+		       smp_load_acquire(&e->worker_generation[worker]) == generation;
 		opening = e->local_coordinating;
 		spin_unlock(&e->local_lock);
 		if (claim) {

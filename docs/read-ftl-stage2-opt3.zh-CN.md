@@ -69,7 +69,7 @@ Opt2 的 `shared_sort` 继续作为对照。Opt3 新增：
 
 - `bulk_reclaim=1`：每 Channel 维护 free job 链的头、尾和长度，协调者在窗口边界做 O(Channel 数) 的整链接回，避免逐项重挂。
 - `lookup_ordered_append=1`：LOOKUP 追加时维护 `(when, order)` 单调性、pending 计数和尾指针。单调时直接与历史尾拼接；逆序时回退到原稳定链表排序。不改变同一时间戳非 LOOKUP 优先于 LOOKUP 的规则。
-- `generation_fast_poll=1`：已参加当前 generation 的 Worker 只读检查 generation/活动标志后直接返回，不获取 `local_lock`；未参加或窗口未打开时仍走完整协议。活动的窗口 descriptor 用 release/acquire 发布。
+- `generation_fast_poll=1`：已参加当前 generation 的 Worker 只读检查 generation/活动标志后直接返回；无活跃窗口和协调者时，只读检查 incoming、未来到期事件和 opening 状态，空闲/opening 轮询不获取 `local_lock`；协调者等待使用每个 Worker 的 release/acquire 完成代，不从锁内轮询 `window_pending`。有工作、窗口竞态或关闭开关时仍走完整锁协议。
 
 ## PCIe 合批
 
