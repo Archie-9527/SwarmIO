@@ -228,6 +228,15 @@ void vdev_exit(struct nvme_vdev *vdev)
 	if (vdev->config.cpu_mask)
 		free_cpumask_var(vdev->config.cpu_mask);
 	vdev->config.cpu_mask = NULL;
+	if (vdev->config.dispatcher_cpu_mask)
+		free_cpumask_var(vdev->config.dispatcher_cpu_mask);
+	vdev->config.dispatcher_cpu_mask = NULL;
+	if (vdev->config.worker_cpu_mask)
+		free_cpumask_var(vdev->config.worker_cpu_mask);
+	vdev->config.worker_cpu_mask = NULL;
+	if (vdev->config.nand_cpu_mask)
+		free_cpumask_var(vdev->config.nand_cpu_mask);
+	vdev->config.nand_cpu_mask = NULL;
 
 	kfree(vdev);
 }

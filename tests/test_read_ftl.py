@@ -1,6 +1,7 @@
 """Run the actual scheduler, command adapter, and CQ writers without a device."""
 from pathlib import Path
 import configparser
+import importlib.util
 import os
 import re
 import shutil
@@ -112,6 +113,8 @@ int main(void) {
     assert(strstr(out.buf, "generation_fast_poll=0 pcie_cross_ready_batch=0"));
     assert(strstr(out.buf, "enable_owner_lookup_flush=0 lookup_owner_flushes=0"));
     assert(strstr(out.buf, "enable_direct_channel_dispatch=0 direct_dispatchers=0"));
+    assert(strstr(out.buf, "enable_dedicated_nand_workers=0 nand_workers=0"));
+    assert(strstr(out.buf, "event_workers=0 event_workers_requested=0"));
     assert(strstr(out.buf, "completion_lock_calls="));
     assert(strstr(out.buf, "heap_overflow=0"));
     assert(strstr(out.buf, "timestamps="));
@@ -277,6 +280,29 @@ int main(void) {
 
 
 class LoadTests(unittest.TestCase):
+    def test_opt4_topology_validation(self):
+        spec = importlib.util.spec_from_file_location(
+            's6_opt4_options', ROOT / 's6-opt4/s6-149/s6_options.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(ROOT / 'configs/read-ftl-opt4-4d4w8n1c.conf')
+        values = dict(config['load'])
+        self.assertEqual(values['dispatcher_cpus'], '8-11')
+        self.assertEqual(values['nand_worker_cpus'], '16-23')
+        module.validate(values, 128)
+        values.update(num_service_units='8', num_workers_per_service_unit='1',
+                      dsa_num_devs='2', dsa_num_grps_per_dev='4',
+                      dsa_wq_sizes='2,15', dsa_num_wqs_per_grp='2',
+                      num_dma_descs_per_worker='15',
+                      dispatcher_cpus='32-39', dma_worker_cpus='40-47',
+                      nand_worker_cpus='48-55', coordinator_cpu='56',
+                      cpus='32-47')
+        module.validate(values, 128)
+        values['nand_worker_cpus'] = '40-47'
+        with self.assertRaises(ValueError):
+            module.validate(values, 128)
+
     def test_ablation_configs(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "s6.conf"
@@ -297,7 +323,7 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual(load["preload"], "existing")
                 self.assertEqual(load["dsa_wq_sizes"], "2,30")
                 groups[path.stem] = load
-            self.assertEqual(len(groups), 37)
+            self.assertEqual(len(groups), 42)
             for a, b, key in [
                 ("legacy", "event", "ftl_timing_engine"),
                 ("event", "ready", "channel_schedule_policy"),
@@ -308,13 +334,22 @@ class LoadTests(unittest.TestCase):
                  "enable_owner_lookup_flush"),
                 ("local4_opt4_owner_flush", "local4_opt4_direct",
                  "enable_direct_channel_dispatch"),
+                ("local4_opt4_direct", "local4_opt4_c",
+                 "enable_dedicated_coordinator"),
+                ("local4_opt4_direct", "local4_opt4_n4",
+                 ("enable_dedicated_nand_workers", "nand_workers")),
+                ("local4_opt4_n4", "local4_opt4_n4_c",
+                 "enable_dedicated_coordinator"),
+                ("local4_opt4_n8_incoming", "local4_opt4_n8_c",
+                 "enable_direct_channel_dispatch"),
                 ("data", "both", "enable_l2p_cache"),
                 ("mapping", "both", "enable_dram_cache"),
                 ("both", "fill_merge", "enable_dram_fill_merge"),
                 ("both", "dram_timing", "enable_dram_timing"),
                 ("dram_timing", "dram_contention", "enable_dram_contention"),
             ]:
-                self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, {key})
+                expected = {key} if isinstance(key, str) else set(key)
+                self.assertEqual({k for k in groups[a] if groups[a][k] != groups[b][k]}, expected)
             self.assertEqual(groups["combined"]["enable_channel_backfill"], "1")
             self.assertEqual(groups["combined"]["enable_dram_fill_merge"], "1")
             for a, b, key in [

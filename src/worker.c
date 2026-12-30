@@ -475,6 +475,22 @@ static int __swarmio_xfer_data_using_dma(struct nvme_rw_command *cmd,
 }
 #endif
 
+/* DMA Workers only participate in timing windows when they are the event
+ * owners. With independent NAND threads they still retire DMA/CQ work but
+ * never touch a private Channel calendar. */
+static void swarmio_worker_poll_ftl(struct swarmio_worker *worker)
+{
+	struct read_ftl *ftl = vdev->ns[0].ftl;
+
+	if (!ftl || !ftl->engine || rftl_event_uses_dedicated_nand(ftl))
+		return;
+	rftl_poll_worker(ftl, ktime_get_ns(),
+			 worker->disp_id *
+				 vdev->config.num_workers_per_service_unit +
+				 worker->id,
+			 vdev->config.num_workers);
+}
+
 /**
  * @brief 推进本地环中尚未提交、等待完成或等待回收的工作项。
  * @param[in,out] worker 当前 worker 及其本地环、DSA 上下文。
@@ -497,10 +513,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	 * channel-local window so the coordinator can finish its barrier. */
 	if (unlikely(READ_ONCE(vdev->stop_flag) || atomic_read(&vdev->io_error)) &&
 	    vdev->ns[0].ftl && rftl_event_is_local(vdev->ns[0].ftl))
-		rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
-				 worker->disp_id * vdev->config.num_workers_per_service_unit +
-					 worker->id,
-				 vdev->config.num_workers);
+		swarmio_worker_poll_ftl(worker);
 
 	/* empty */
 	if (local_queue->head == local_queue_tail) {
@@ -508,11 +521,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 		 * input even when this Worker has no local DMA slot. Progress must
 		 * not depend on this queue being non-empty. */
 		if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
-			rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
-					 worker->disp_id *
-							 vdev->config.num_workers_per_service_unit +
-						 worker->id,
-					 vdev->config.num_workers);
+			swarmio_worker_poll_ftl(worker);
 		return;
 	}
 
@@ -576,10 +585,7 @@ void swarmio_proc_io(struct swarmio_worker *worker, unsigned long *last_io_time)
 	/* Poll even if no further SQ entries arrive. Model progress is
 	 * independent of the order in which DMA callbacks fire. */
 	if (vdev->ns[0].ftl && vdev->ns[0].ftl->engine)
-		rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
-				 worker->disp_id * vdev->config.num_workers_per_service_unit +
-					 worker->id,
-				 vdev->config.num_workers);
+		swarmio_worker_poll_ftl(worker);
 
 	/* loop2: completion */
 	i = local_queue->head;
@@ -782,11 +788,7 @@ static int swarmio_worker_thread_fn(void *data)
 			   rftl_event_is_local(vdev->ns[0].ftl)) {
 			/* A faulting Worker may have skipped proc_io; keep it in
 			 * the current window barrier until the coordinator quiesces. */
-			rftl_poll_worker(vdev->ns[0].ftl, ktime_get_ns(),
-					 worker->disp_id *
-							 vdev->config.num_workers_per_service_unit +
-						 worker->id,
-					 vdev->config.num_workers);
+			swarmio_worker_poll_ftl(worker);
 		}
 		if (CONFIG_SWARMIO_IDLE_TIMEOUT != 0 &&
 		    time_after(jiffies,
@@ -857,7 +859,11 @@ int swarmio_worker_init(struct nvme_vdev *vdev)
 		j = worker->disp_id * (1 + num_workers_per_service_unit) + 1 +
 		    worker->id;
 #endif
-		worker->cpu_id = cpumask_nth(j, vdev->config.cpu_mask);
+		if (cpumask_weight(vdev->config.worker_cpu_mask))
+			worker->cpu_id = cpumask_nth(
+				i, vdev->config.worker_cpu_mask);
+		else
+			worker->cpu_id = cpumask_nth(j, vdev->config.cpu_mask);
 
 		/* allocate and initialize work queue */
 		local_queue = &worker->local_queue;
@@ -979,4 +985,112 @@ void swarmio_worker_exit(struct nvme_vdev *vdev)
 	kfree(vdev->workers);
 	vdev->workers = NULL;
 	vdev->num_workers_initialized = 0;
+}
+
+static int swarmio_nand_thread_fn(void *data)
+{
+	struct swarmio_event_thread *thread = data;
+
+	while (!kthread_should_stop()) {
+		if (READ_ONCE(vdev->is_threads_initialized)) {
+			struct read_ftl *ftl = vdev->ns[0].ftl;
+
+			if (ftl && ftl->engine)
+				rftl_nand_poll_worker(ftl, ktime_get_ns(),
+						      thread->id,
+						      vdev->num_nand_workers_initialized);
+		}
+		cond_resched();
+		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
+				      &vdev->wait_queue);
+	}
+	return 0;
+}
+
+static int swarmio_coordinator_thread_fn(void *data)
+{
+	while (!kthread_should_stop()) {
+		if (READ_ONCE(vdev->is_threads_initialized)) {
+			struct read_ftl *ftl = vdev->ns[0].ftl;
+
+			if (ftl && ftl->engine)
+				rftl_coordinator_poll(ftl, ktime_get_ns());
+		}
+		cond_resched();
+		__thread_wait_on_flag(&vdev->stop_flag, &vdev->num_waiting,
+				      &vdev->wait_queue);
+	}
+	return 0;
+}
+
+int swarmio_event_roles_init(struct nvme_vdev *vdev)
+{
+	struct read_ftl *ftl = vdev->ns[0].ftl;
+	unsigned int i, count;
+	int ret;
+
+	vdev->nand_threads = NULL;
+	vdev->num_nand_workers_initialized = 0;
+	vdev->coordinator_task = NULL;
+	if (!ftl || !ftl->engine)
+		return 0;
+	count = rftl_event_nand_workers(ftl);
+	if (!count && !rftl_event_uses_dedicated_coordinator(ftl))
+		return 0;
+	if (count) {
+		vdev->nand_threads = kcalloc(count, sizeof(*vdev->nand_threads),
+					     GFP_KERNEL);
+		if (!vdev->nand_threads)
+			return -ENOMEM;
+		for (i = 0; i < count; i++) {
+			struct swarmio_event_thread *thread =
+				&vdev->nand_threads[i];
+
+			thread->id = i;
+			thread->task = kthread_create(swarmio_nand_thread_fn,
+						      thread, "swarmio_nand_%u", i);
+			if (IS_ERR(thread->task)) {
+				ret = PTR_ERR(thread->task);
+				thread->task = NULL;
+				swarmio_event_roles_exit(vdev);
+				return ret;
+			}
+			kthread_bind(thread->task,
+				     cpumask_nth(i, vdev->config.nand_cpu_mask));
+			wake_up_process(thread->task);
+			vdev->num_nand_workers_initialized = i + 1;
+		}
+	}
+	if (rftl_event_uses_dedicated_coordinator(ftl)) {
+		vdev->coordinator_task =
+			kthread_create(swarmio_coordinator_thread_fn, NULL,
+				       "swarmio_coordinator");
+		if (IS_ERR(vdev->coordinator_task)) {
+			ret = PTR_ERR(vdev->coordinator_task);
+			vdev->coordinator_task = NULL;
+			swarmio_event_roles_exit(vdev);
+			return ret;
+		}
+		kthread_bind(vdev->coordinator_task,
+			     vdev->config.coordinator_cpu);
+		wake_up_process(vdev->coordinator_task);
+	}
+	return 0;
+}
+
+void swarmio_event_roles_exit(struct nvme_vdev *vdev)
+{
+	unsigned int i;
+
+	if (vdev->nand_threads) {
+		for (i = 0; i < vdev->num_nand_workers_initialized; i++)
+			if (vdev->nand_threads[i].task)
+				kthread_stop(vdev->nand_threads[i].task);
+		kfree(vdev->nand_threads);
+		vdev->nand_threads = NULL;
+	}
+	vdev->num_nand_workers_initialized = 0;
+	if (vdev->coordinator_task)
+		kthread_stop(vdev->coordinator_task);
+	vdev->coordinator_task = NULL;
 }

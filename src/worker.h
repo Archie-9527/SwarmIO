@@ -104,5 +104,7 @@ struct swarmio_worker {
 
 int swarmio_worker_init(struct nvme_vdev *vdev);
 void swarmio_worker_exit(struct nvme_vdev *vdev);
+int swarmio_event_roles_init(struct nvme_vdev *vdev);
+void swarmio_event_roles_exit(struct nvme_vdev *vdev);
 
 #endif /* _SWARMIO_WORKER_H */

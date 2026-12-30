@@ -17,6 +17,11 @@
 #include "queue.h"
 
 /// @brief 虚拟 PCI/NVMe 设备共享状态，供服务线程访问队列和后备区。
+struct swarmio_event_thread {
+	struct task_struct *task;
+	unsigned int id;
+};
+
 struct nvme_vdev {
 	struct pci_bus *virt_bus;
 	void *virtDev;
@@ -95,6 +100,9 @@ struct nvme_vdev {
 
 	bool dsa_enabled; /**< 记录是否已启用 DSA 设备，供错误和卸载清理使用。 */
 	bool is_threads_initialized;
+	struct swarmio_event_thread *nand_threads;
+	unsigned int num_nand_workers_initialized;
+	struct task_struct *coordinator_task;
 };
 
 extern struct nvme_vdev *nvme_vdev;

@@ -22,7 +22,9 @@ def variants():
                 lookup_ordered_append="0", local_accounting="0",
                 generation_fast_poll="0", pcie_cross_ready_batch="0",
                 enable_owner_lookup_flush="0",
-                enable_direct_channel_dispatch="0")
+                enable_direct_channel_dispatch="0",
+                enable_dedicated_nand_workers="0", nand_workers="0",
+                enable_dedicated_coordinator="0")
     ready = dict(channel_schedule_policy="ready_first")
     backfill = dict(ready, enable_channel_backfill="1")
     slots = dict(page_buffer_slots="2")
@@ -51,6 +53,10 @@ def variants():
     pcie_cross = dict(pcie_cross_ready_batch="1")
     owner_flush = dict(enable_owner_lookup_flush="1")
     direct = dict(enable_direct_channel_dispatch="1")
+    nand4 = dict(enable_dedicated_nand_workers="1", nand_workers="4")
+    nand8 = dict(enable_dedicated_nand_workers="1", nand_workers="8",
+                 event_workers="8")
+    coord = dict(enable_dedicated_coordinator="1")
     groups = {
         "legacy": dict(ftl_timing_engine="legacy"), "event": {},
         "ready": ready, "backfill": backfill, "slots": slots, "pipeline": pipeline,
@@ -84,6 +90,25 @@ def variants():
                                **bulk_reclaim, **lookup_ordered,
                                **local_accounting, **fast_poll,
                                **pcie_cross, **owner_flush, **direct},
+        "local4_opt4_c": {**local4_all, **private_merge, **bulk_reclaim,
+                          **lookup_ordered, **local_accounting, **fast_poll,
+                          **pcie_cross, **owner_flush, **direct, **coord},
+        "local4_opt4_n4": {**local4_all, **private_merge, **bulk_reclaim,
+                           **lookup_ordered, **local_accounting, **fast_poll,
+                           **pcie_cross, **owner_flush, **direct, **nand4},
+        "local4_opt4_n4_c": {**local4_all, **private_merge, **bulk_reclaim,
+                             **lookup_ordered, **local_accounting,
+                             **fast_poll, **pcie_cross, **owner_flush,
+                             **direct, **nand4, **coord},
+        "local4_opt4_n8_c": {**local4_all, **private_merge, **bulk_reclaim,
+                             **lookup_ordered, **local_accounting,
+                             **fast_poll, **pcie_cross, **owner_flush,
+                             **direct, **nand8, **coord},
+        "local4_opt4_n8_incoming": {**local4_all, **private_merge,
+                                    **bulk_reclaim, **lookup_ordered,
+                                    **local_accounting, **fast_poll,
+                                    **pcie_cross, **owner_flush, **nand8,
+                                    **coord},
     }
     for name, changes in groups.items():
         yield name, {**base, **changes}

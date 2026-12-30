@@ -1142,6 +1142,142 @@ static void test_direct_validation(void)
 	rftl_destroy(&f);
 }
 
+static void *nand_poll_worker(void *arg)
+{
+	struct mt_ctx *c = arg;
+
+	while (!atomic_load_explicit(&c->stop, memory_order_relaxed)) {
+		u64 now = atomic_fetch_add_explicit(c->clock, 1000000,
+						    memory_order_relaxed);
+
+		rftl_nand_poll_worker(c->f, now, c->id, c->workers);
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void *coordinator_poll_worker(void *arg)
+{
+	struct mt_ctx *c = arg;
+
+	while (!atomic_load_explicit(&c->stop, memory_order_relaxed)) {
+		u64 now = atomic_fetch_add_explicit(c->clock, 1000000,
+						    memory_order_relaxed);
+
+		rftl_coordinator_poll(c->f, now);
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void test_dedicated_roles(void)
+{
+	enum { N = 256 };
+	struct role_combo {
+		bool nand, coordinator, direct;
+		u32 owners;
+	} combos[] = {
+		{ false, false, false, 4 },
+		{ false, true, false, 4 },
+		{ true, false, false, 4 },
+		{ true, true, false, 4 },
+		{ false, true, false, 1 },
+		{ true, true, false, 1 },
+		{ true, true, true, 4 },
+	};
+	struct rftl_geometry g = geometry(8);
+	struct rftl_options base = local_staged_options();
+	struct rftl_options o;
+	struct read_ftl f;
+	struct rftl_event_stats s;
+	atomic_ullong clock = 100000000ULL;
+	u32 c, i;
+
+	base.event_pool_entries = 8192;
+	base.event_batch = true;
+	base.lookup_ordered_append = true;
+	base.completion_mode = RFTL_COMPLETION_PRIVATE_MERGE;
+	base.bulk_reclaim = true;
+	base.generation_fast_poll = true;
+	base.owner_lookup_flush = true;
+	base.worker_count = 4;
+	assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+	assert(!rftl_event_init(&f, &base, 0, 0));
+	for (i = 0; i < N; i++) {
+		u64 lba = (i % 5) ? i % 64 : 1 + (i % 1024);
+		u32 bytes = !(i % 29) ? RFTL_MAX_IO :
+			    (!(i % 7) ? 8192 : 512);
+
+		assert(rftl_submit(&f, i % 4, lba, bytes,
+				   (u64)(N - i) * 1000ULL,
+				   &res[0].targets[i]));
+	}
+	rftl_advance(&f, 1000000000000ULL);
+	copy_result(&f, &res[0]);
+	assert_drained(&f, &res[0], N);
+	rftl_destroy(&f);
+
+	for (c = 0; c < sizeof(combos) / sizeof(combos[0]); c++) {
+		struct mt_ctx ctx[4], coord_ctx;
+		pthread_t th[4], coord_th;
+		u32 owners = combos[c].owners;
+
+		o = base;
+		o.worker_count = owners;
+		o.dedicated_nand_workers = combos[c].nand;
+		o.nand_workers = combos[c].nand ? owners : 0;
+		o.dedicated_coordinator = combos[c].coordinator;
+		o.direct_channel_dispatch = combos[c].direct;
+		o.dispatcher_count = combos[c].direct ? 4 : 0;
+		assert(!rftl_init(&f, &g, 1ULL << 30, 0, true, 4));
+		assert(!rftl_event_init(&f, &o, 0, 0));
+		for (i = 0; i < N; i++) {
+			u64 lba = (i % 5) ? i % 64 : 1 + (i % 1024);
+			u32 bytes = !(i % 29) ? RFTL_MAX_IO :
+				    (!(i % 7) ? 8192 : 512);
+
+			assert(rftl_submit(&f, i % 4, lba, bytes,
+					   (u64)(N - i) * 1000ULL,
+					   &res[1].targets[i]));
+		}
+		for (i = 0; i < owners; i++) {
+			ctx[i] = (struct mt_ctx){ .f = &f, .id = i,
+						  .workers = owners,
+						  .clock = &clock };
+			atomic_init(&ctx[i].stop, 0);
+			assert(!pthread_create(&th[i], NULL,
+					       combos[c].nand ?
+					       nand_poll_worker : poll_worker,
+					       &ctx[i]));
+		}
+		if (combos[c].coordinator) {
+			coord_ctx = (struct mt_ctx){ .f = &f, .clock = &clock };
+			atomic_init(&coord_ctx.stop, 0);
+			assert(!pthread_create(&coord_th, NULL,
+					       coordinator_poll_worker,
+					       &coord_ctx));
+		}
+		wait_completed(&f, N);
+		for (i = 0; i < owners; i++)
+			atomic_store_explicit(&ctx[i].stop, 1,
+					      memory_order_relaxed);
+		for (i = 0; i < owners; i++)
+			pthread_join(th[i], NULL);
+		if (combos[c].coordinator) {
+			atomic_store_explicit(&coord_ctx.stop, 1,
+					      memory_order_relaxed);
+			pthread_join(coord_th, NULL);
+		}
+		copy_result(&f, &res[1]);
+		assert_drained(&f, &res[1], N);
+		compare_core(&res[0], &res[1], g.num_channels, 0, N);
+		rftl_event_snapshot(&f, &s);
+		if (combos[c].coordinator)
+			assert(s.coordinator_polls > 0);
+		rftl_destroy(&f);
+	}
+}
+
 int main(void)
 {
 	test_fastpath();
@@ -1166,6 +1302,7 @@ int main(void)
 	test_direct_queue_backpressure();
 	test_direct_reset_drain();
 	test_direct_validation();
+	test_dedicated_roles();
 	puts("event opt2: checks passed");
 	return 0;
 }

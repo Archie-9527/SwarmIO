@@ -125,6 +125,10 @@ struct swarmio_cfg {
 	unsigned int num_workers_per_service_unit;
 	unsigned int num_workers;
 	cpumask_var_t cpu_mask; /**< 用于绑定服务线程的 CPU 集合。 */
+	cpumask_var_t dispatcher_cpu_mask; /**< Opt4 显式 Dispatcher CPU 集合。 */
+	cpumask_var_t worker_cpu_mask; /**< Opt4 显式 DMA Worker CPU 集合。 */
+	cpumask_var_t nand_cpu_mask; /**< Opt4 独立 NAND owner CPU 集合。 */
+	int coordinator_cpu; /**< Opt4 独立协调线程 CPU，-1 表示未指定。 */
 
 	/* TODO Refactoring storage configurations */
 	unsigned int num_sched_insts; /**< 相互独立的模型调度实例数。 */
@@ -209,6 +213,8 @@ static inline void __thread_wait_on_flag(int *flag, atomic_t *num_waiting,
 struct swarmio_dispatcher;
 struct swarmio_worker;
 struct nvme_vdev;
+struct seq_file;
+void swarmio_show_role_cpus(struct seq_file *out);
 
 /// @brief 单个模型调度实例的共享时序状态。
 struct sched_inst_stat_t {

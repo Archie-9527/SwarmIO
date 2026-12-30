@@ -47,27 +47,31 @@ def runtime():
     return {k: (PARAM / k).read_text().strip() for k in keys if (PARAM / k).is_file()}
 
 def dsa_info(info):
-    if not DSA.is_dir():
-        return ["dsa0 未在 /sys/bus/dsa/devices 中找到"]
-    driver = (DSA / "driver").resolve().name if (DSA / "driver").is_symlink() else "unbound"
-    lines = [f"dsa0.driver={driver}"]
-    for key in ("state", "cmd_status", "max_groups", "max_work_queues",
-                "max_engines", "max_work_queues_size"):
-        path = DSA / key
-        if path.is_file():
-            lines.append(f"dsa0.{key}={path.read_text().strip()}")
-    cap = DSA / "max_work_queues_size"
-    if cap.is_file() and info.get("dsa_wq_sizes") and info.get("dsa_num_grps_per_dev"):
-        total = int(info["dsa_num_grps_per_dev"]) * sum(map(int,info["dsa_wq_sizes"].split(",")))
-        limit = int(cap.read_text())
-        lines.append(f"dsa0.requested_total_wq_size={total} limit={limit}")
-        if total > limit:
-            lines.append("请求的 WQ 总深度超过 dsa0 上限，请调整 WQ 大小和 Worker 描述符数。")
+    lines = []
+    for dev in range(int(info.get("dsa_num_devs", "1"))):
+        root = Path("/sys/bus/dsa/devices") / f"dsa{dev}"
+        if not root.is_dir():
+            lines.append(f"dsa{dev} 未在 /sys/bus/dsa/devices 中找到")
+            continue
+        driver = (root / "driver").resolve().name if (root / "driver").is_symlink() else "unbound"
+        lines.append(f"dsa{dev}.driver={driver}")
+        for key in ("state", "cmd_status", "max_groups", "max_work_queues",
+                    "max_engines", "max_work_queues_size"):
+            path = root / key
+            if path.is_file():
+                lines.append(f"dsa{dev}.{key}={path.read_text().strip()}")
+        cap = root / "max_work_queues_size"
+        if cap.is_file() and info.get("dsa_wq_sizes") and info.get("dsa_num_grps_per_dev"):
+            total = int(info["dsa_num_grps_per_dev"]) * sum(map(int,info["dsa_wq_sizes"].split(",")))
+            limit = int(cap.read_text())
+            lines.append(f"dsa{dev}.requested_total_wq_size={total} limit={limit}")
+            if total > limit:
+                lines.append("请求的 WQ 总深度超过该 DSA 上限，请调整 WQ 大小和 Worker 描述符数。")
     return lines
 
 def require_dma(info):
     require(all(info.get(k) == "Y" for k in ("disp_using_dma", "worker_using_dma")),
-            "本轮要求两条 DMA 路径均开启。请先检查 dsa0 绑定和 WQ 配置。")
+            "本轮要求两条 DMA 路径均开启。请先检查 DSA 绑定和 WQ 配置。")
 
 def snapshot(folder, args):
     folder.mkdir(parents=True, exist_ok=True)

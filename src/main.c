@@ -16,6 +16,8 @@
 #include <linux/delay.h>
 #include <linux/sched/clock.h>
 #include <linux/version.h>
+#include <linux/cpu.h>
+#include <linux/seq_file.h>
 
 #ifdef CONFIG_X86
 #include <asm/e820/types.h>
@@ -27,6 +29,7 @@
 #include "dispatcher.h"
 #include "worker.h"
 #include "dsa/dsa.h"
+#include "ftl/event.h"
 
 /****************************************************************
  * Memory Layout
@@ -63,6 +66,10 @@ static unsigned int num_service_units = 1; /**< 服务单元数，每个单元�
 static unsigned int num_workers_per_service_unit = 1; /**< 每个服务单元的 worker 数。 */
 
 static char *cpus; /**< 线程绑定使用的 CPU 列表，支持逗号和范围表示法。 */
+static char *dispatcher_cpus; /**< Opt4 显式 Dispatcher CPU 列表。 */
+static char *dma_worker_cpus; /**< Opt4 显式 DMA Worker CPU 列表。 */
+static char *nand_worker_cpus; /**< Opt4 独立 NAND owner CPU 列表。 */
+static int coordinator_cpu = -1; /**< Opt4 独立协调线程 CPU。 */
 
 static bool unload_ready;
 bool trace_first_io; /**< 记录每个 I/O 队列首次取命令、发布完成和回收的进度。 */
@@ -129,6 +136,18 @@ module_param(cpus, charp, 0444);
 MODULE_PARM_DESC(
 	cpus,
 	"Comma-separated list of CPU IDs and CPU ID ranges (e.g., 1,2,3-4)");
+module_param(dispatcher_cpus, charp, 0444);
+MODULE_PARM_DESC(dispatcher_cpus,
+		 "Optional CPU list for Dispatchers; requires dma_worker_cpus");
+module_param(dma_worker_cpus, charp, 0444);
+MODULE_PARM_DESC(dma_worker_cpus,
+		 "Optional CPU list for DMA Workers; requires dispatcher_cpus");
+module_param(nand_worker_cpus, charp, 0444);
+MODULE_PARM_DESC(nand_worker_cpus,
+		 "CPU list for independent NAND owners when enabled");
+module_param(coordinator_cpu, int, 0444);
+MODULE_PARM_DESC(coordinator_cpu,
+		 "CPU of the independent coordinator, -1 when disabled");
 module_param(num_service_units, uint, 0644);
 MODULE_PARM_DESC(
 	num_service_units,
@@ -362,6 +381,52 @@ static int __init __validate_dsa_params(void)
 }
 #endif
 
+static void __free_role_masks(struct swarmio_cfg *config)
+{
+	if (config->dispatcher_cpu_mask)
+		free_cpumask_var(config->dispatcher_cpu_mask);
+	config->dispatcher_cpu_mask = NULL;
+	if (config->worker_cpu_mask)
+		free_cpumask_var(config->worker_cpu_mask);
+	config->worker_cpu_mask = NULL;
+	if (config->nand_cpu_mask)
+		free_cpumask_var(config->nand_cpu_mask);
+	config->nand_cpu_mask = NULL;
+	if (config->cpu_mask)
+		free_cpumask_var(config->cpu_mask);
+	config->cpu_mask = NULL;
+}
+
+static int __parse_role_cpus(const char *name, const char *list,
+			     cpumask_var_t mask, unsigned int expected)
+{
+	unsigned int cpu, count = 0;
+	int ret;
+
+	if (!list || !*list)
+		return 0;
+	ret = cpulist_parse(list, mask);
+	if (ret)
+		return ret;
+	for_each_cpu(cpu, mask) {
+		if (!cpu_online(cpu)) {
+			SWARMIO_ERROR("%s contains offline CPU %u\n", name, cpu);
+			return -EINVAL;
+		}
+		count++;
+	}
+	if (!count) {
+		SWARMIO_ERROR("%s is empty\n", name);
+		return -EINVAL;
+	}
+	if (expected && count != expected) {
+		SWARMIO_ERROR("%s has %u CPUs, expected %u\n", name, count,
+			      expected);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 /**
  * @brief 校验模块参数并建立后备 DRAM、SQE 暂存区和 CPU 绑定配置。
  * @param[out] config 待写入的模块配置。
@@ -374,6 +439,8 @@ static int __load_configs(struct swarmio_cfg *config)
 	char *cpu;
 	unsigned int i = 0;
 	int ret, num_cpus;
+	bool have_dw_override = dispatcher_cpus && *dispatcher_cpus;
+	bool have_worker_override = dma_worker_cpus && *dma_worker_cpus;
 
 	ret = __validate_configs();
 	if (ret < 0)
@@ -403,6 +470,10 @@ static int __load_configs(struct swarmio_cfg *config)
 			"[memmap_size] cmd buffer size must not exceed 4 GiB\n");
 		return -EINVAL;
 	}
+	if (have_dw_override != have_worker_override) {
+		SWARMIO_ERROR("dispatcher_cpus and dma_worker_cpus must be provided together\n");
+		return -EINVAL;
+	}
 
 	if (!alloc_cpumask_var(&config->cpu_mask, GFP_KERNEL)) {
 		SWARMIO_ERROR("failed to allocate cpu mask\n");
@@ -418,18 +489,125 @@ static int __load_configs(struct swarmio_cfg *config)
 		config->cpu_mask = NULL;
 		return -EINVAL;
 	}
-
-	if (num_cpus < (config->num_service_units + config->num_workers)) {
+	if (!alloc_cpumask_var(&config->dispatcher_cpu_mask, GFP_KERNEL) ||
+	    !alloc_cpumask_var(&config->worker_cpu_mask, GFP_KERNEL) ||
+	    !alloc_cpumask_var(&config->nand_cpu_mask, GFP_KERNEL)) {
+		SWARMIO_ERROR("failed to allocate role CPU masks\n");
+		__free_role_masks(config);
+		return -ENOMEM;
+	}
+	cpumask_clear(config->dispatcher_cpu_mask);
+	cpumask_clear(config->worker_cpu_mask);
+	cpumask_clear(config->nand_cpu_mask);
+	config->coordinator_cpu = coordinator_cpu;
+	ret = __parse_role_cpus("dispatcher_cpus", dispatcher_cpus,
+				config->dispatcher_cpu_mask,
+				config->num_service_units);
+	if (ret)
+		goto fail_masks;
+	ret = __parse_role_cpus("dma_worker_cpus", dma_worker_cpus,
+				config->worker_cpu_mask, config->num_workers);
+	if (ret)
+		goto fail_masks;
+	ret = __parse_role_cpus("nand_worker_cpus", nand_worker_cpus,
+				config->nand_cpu_mask, 0);
+	if (ret)
+		goto fail_masks;
+	if (have_dw_override &&
+	    cpumask_intersects(config->dispatcher_cpu_mask,
+			       config->worker_cpu_mask)) {
+		SWARMIO_ERROR("dispatcher_cpus and dma_worker_cpus overlap\n");
+		ret = -EINVAL;
+		goto fail_masks;
+	}
+	if (!have_dw_override &&
+	    num_cpus < (config->num_service_units + config->num_workers)) {
 		SWARMIO_ERROR(
 			"CPUs provided (%d) are fewer than required (%d)\n",
 			num_cpus,
 			config->num_service_units + config->num_workers);
-		free_cpumask_var(config->cpu_mask);
-		config->cpu_mask = NULL;
-		return -EINVAL;
+		ret = -EINVAL;
+		goto fail_masks;
+	}
+	if (cpumask_weight(config->nand_cpu_mask)) {
+		if ((have_dw_override &&
+		     (cpumask_intersects(config->nand_cpu_mask,
+					 config->dispatcher_cpu_mask) ||
+		      cpumask_intersects(config->nand_cpu_mask,
+					 config->worker_cpu_mask))) ||
+		    (!have_dw_override &&
+		     cpumask_intersects(config->nand_cpu_mask,
+					config->cpu_mask))) {
+			SWARMIO_ERROR("nand_worker_cpus overlaps Dispatcher/DMA CPUs\n");
+			ret = -EINVAL;
+			goto fail_masks;
+		}
+	}
+	if (coordinator_cpu >= 0) {
+		if (coordinator_cpu >= nr_cpu_ids ||
+		    !cpu_online(coordinator_cpu)) {
+			SWARMIO_ERROR("coordinator_cpu %d is not online\n",
+				      coordinator_cpu);
+			ret = -EINVAL;
+			goto fail_masks;
+		}
+		if ((have_dw_override &&
+		     (cpumask_test_cpu(coordinator_cpu,
+				       config->dispatcher_cpu_mask) ||
+		      cpumask_test_cpu(coordinator_cpu,
+				       config->worker_cpu_mask))) ||
+		    (!have_dw_override &&
+		     cpumask_test_cpu(coordinator_cpu, config->cpu_mask)) ||
+		    cpumask_test_cpu(coordinator_cpu, config->nand_cpu_mask)) {
+			SWARMIO_ERROR("coordinator_cpu conflicts with a service role\n");
+			ret = -EINVAL;
+			goto fail_masks;
+		}
 	}
 
 	return 0;
+fail_masks:
+	__free_role_masks(config);
+	return ret;
+}
+
+void swarmio_show_role_cpus(struct seq_file *out)
+{
+	struct swarmio_cfg *cfg;
+	unsigned int i;
+
+	if (!vdev)
+		return;
+	cfg = &vdev->config;
+	seq_puts(out, "role_cpu_map=");
+	for (i = 0; i < vdev->num_service_units_initialized; i++)
+		seq_printf(out, "%sD%u:%u", i ? "," : "", i,
+			   vdev->dispatchers[i].cpu_id);
+	for (i = 0; i < vdev->num_workers_initialized; i++)
+		seq_printf(out, "%sW%u:%u", i ? "," : "",
+			   i, vdev->workers[i].cpu_id);
+	for (i = 0; i < vdev->num_nand_workers_initialized; i++)
+		seq_printf(out, ",N%u:%u", i,
+			   cpumask_nth(i, cfg->nand_cpu_mask));
+	if (vdev->coordinator_task)
+		seq_printf(out, ",C:%d", cfg->coordinator_cpu);
+	seq_printf(out, " role_threads=dispatchers:%u workers:%u nand:%u coordinator:%u\n",
+		   vdev->num_service_units_initialized,
+		   vdev->num_workers_initialized,
+		   vdev->num_nand_workers_initialized,
+		   vdev->coordinator_task ? 1U : 0U);
+	seq_puts(out, "event_owner_cpus=");
+	if (vdev->ns && vdev->ns[0].ftl &&
+	    rftl_event_uses_dedicated_nand(vdev->ns[0].ftl)) {
+		for (i = 0; i < vdev->num_nand_workers_initialized; i++)
+			seq_printf(out, "%s%u", i ? "," : "",
+				   cpumask_nth(i, cfg->nand_cpu_mask));
+	} else {
+		for (i = 0; i < vdev->num_workers_initialized; i++)
+			seq_printf(out, "%s%u", i ? "," : "",
+				   vdev->workers[i].cpu_id);
+	}
+	seq_putc(out, '\n');
 }
 
 /**
@@ -500,9 +678,12 @@ static int swarmio_init(void)
 	ret = swarmio_worker_init(vdev);
 	if (ret)
 		goto err_committers;
+	ret = swarmio_event_roles_init(vdev);
+	if (ret)
+		goto err_roles;
 	ret = swarmio_dispatcher_init(vdev);
 	if (ret)
-		goto err_workers;
+		goto err_roles;
 	/* module_exit cannot report an unsuccessful drain. */
 	__module_get(THIS_MODULE);
 	WRITE_ONCE(vdev->is_threads_initialized, true);
@@ -513,7 +694,8 @@ static int swarmio_init(void)
 
 	return 0;
 
-err_workers:
+err_roles:
+	swarmio_event_roles_exit(vdev);
 	swarmio_worker_exit(vdev);
 err_committers:
 #ifdef CONFIG_SWARMIO_COMMIT
@@ -539,6 +721,7 @@ static void swarmio_exit(void)
 
 	swarmio_dispatcher_exit(vdev);
 	swarmio_worker_exit(vdev);
+	swarmio_event_roles_exit(vdev);
 #ifdef CONFIG_SWARMIO_COMMIT
 	swarmio_committer_exit(vdev);
 #endif

@@ -25,6 +25,8 @@ struct rftl_options {
 	bool owner_lookup_flush;
 	/* Opt4: dispatcher-owned SPSC queues feed static Channel owners. */
 	bool direct_channel_dispatch;
+	/* Opt4: independent NAND owners and an independent coordinator. */
+	bool dedicated_nand_workers, dedicated_coordinator;
 	enum rftl_completion_mode completion_mode;
 	bool enable_pending_merge, enable_output_coalescing, enable_nand_pipeline;
 	u32 page_buffer_slots, nand_command_ns, event_pool_entries;
@@ -38,6 +40,7 @@ struct rftl_options {
 	enum rftl_replace data_policy, map_policy;
 	enum rftl_fill fill;
 	u32 event_batch_size, pcie_batch_size, worker_count;
+	u32 worker_count_requested, nand_workers;
 	/* Derived from the device topology, not a module parameter. */
 	u32 dispatcher_count;
 };
@@ -106,6 +109,7 @@ struct rftl_event_stats {
 	u64 direct_commits, direct_requests, direct_entries;
 	u64 direct_owner_entries, direct_retries, direct_queue_full;
 	u64 direct_pending_fragments, direct_peak_queue;
+	u64 coordinator_polls;
 };
 
 int rftl_event_init(struct read_ftl *ftl, const struct rftl_options *opt, u64 reserved_start,
@@ -122,6 +126,11 @@ void rftl_poll(struct read_ftl *ftl, u64 now);
 /* Channel-local mode uses the global worker index, not worker->id (which is
  * local to a service unit), to select statically owned channels. */
 void rftl_poll_worker(struct read_ftl *ftl, u64 now, u32 worker, u32 workers);
+void rftl_nand_poll_worker(struct read_ftl *ftl, u64 now, u32 owner, u32 owners);
+void rftl_coordinator_poll(struct read_ftl *ftl, u64 now);
+bool rftl_event_uses_dedicated_nand(const struct read_ftl *ftl);
+bool rftl_event_uses_dedicated_coordinator(const struct read_ftl *ftl);
+u32 rftl_event_nand_workers(const struct read_ftl *ftl);
 /* Control-plane pause/fault cooperation: stop opening new windows, let an
  * already open generation finish, and allow paused Workers to participate. */
 void rftl_event_quiesce(struct read_ftl *ftl, bool on);

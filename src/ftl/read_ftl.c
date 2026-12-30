@@ -99,6 +99,9 @@ module_param_named(generation_fast_poll, options.generation_fast_poll, bool, 044
 module_param_named(pcie_cross_ready_batch, options.pcie_cross_ready_batch, bool, 0444);
 module_param_named(enable_owner_lookup_flush, options.owner_lookup_flush, bool, 0444);
 module_param_named(enable_direct_channel_dispatch, options.direct_channel_dispatch, bool, 0444);
+module_param_named(enable_dedicated_nand_workers, options.dedicated_nand_workers, bool, 0444);
+module_param_named(nand_workers, options.nand_workers, uint, 0444);
+module_param_named(enable_dedicated_coordinator, options.dedicated_coordinator, bool, 0444);
 EVENT_PARAM(enable_dram_cache, bool);
 EVENT_PARAM(dram_cache_capacity_mb, uint);
 EVENT_PARAM(dram_cache_line_bytes, uint);
@@ -318,16 +321,82 @@ int read_ftl_init_namespace(struct swarmio_nvme_ns *ns, struct nvme_vdev *dev)
 		kfree(ftl);
 		return ret;
 	}
+	options.worker_count_requested = options.worker_count;
 	if (options.channel_local) {
-		if (!options.worker_count)
+		if (options.dedicated_nand_workers) {
+			u32 limit = geometry.num_channels < 64 ?
+					    geometry.num_channels : 64;
+
+			if (!options.nand_workers || options.nand_workers > limit) {
+				SWARMIO_ERROR("nand_workers=%u must be 1..%u\n",
+					      options.nand_workers, limit);
+				rftl_destroy(ftl);
+				kfree(ftl);
+				return -EINVAL;
+			}
+			if (options.worker_count &&
+			    options.worker_count != options.nand_workers) {
+				SWARMIO_ERROR("event_workers=%u must match nand_workers=%u or be 0\n",
+					      options.worker_count,
+					      options.nand_workers);
+				rftl_destroy(ftl);
+				kfree(ftl);
+				return -EINVAL;
+			}
+			/* The independent N threads are the actual event owners. */
+			options.worker_count = options.nand_workers;
+		} else if (options.nand_workers) {
+			SWARMIO_ERROR("nand_workers requires enable_dedicated_nand_workers=1\n");
+			rftl_destroy(ftl);
+			kfree(ftl);
+			return -EINVAL;
+		} else if (!options.worker_count) {
 			options.worker_count = cfg->num_workers;
-		if (!options.worker_count || options.worker_count > cfg->num_workers) {
+		}
+		if (!options.dedicated_nand_workers &&
+		    (!options.worker_count ||
+		     options.worker_count > cfg->num_workers)) {
 			SWARMIO_ERROR("event_workers=%u is invalid for %u workers\n",
 				      options.worker_count, cfg->num_workers);
 			rftl_destroy(ftl);
 			kfree(ftl);
 			return -EINVAL;
 		}
+	}
+	if (!options.channel_local &&
+	    (cpumask_weight(cfg->nand_cpu_mask) || cfg->coordinator_cpu >= 0)) {
+		SWARMIO_ERROR("NAND/coordinator CPU lists require channel_local\n");
+		rftl_destroy(ftl);
+		kfree(ftl);
+		return -EINVAL;
+	}
+	if (options.dedicated_nand_workers) {
+		if (cpumask_weight(cfg->nand_cpu_mask) != options.nand_workers) {
+			SWARMIO_ERROR("nand_worker_cpus has %u CPUs, expected %u\n",
+				      cpumask_weight(cfg->nand_cpu_mask),
+				      options.nand_workers);
+			rftl_destroy(ftl);
+			kfree(ftl);
+			return -EINVAL;
+		}
+	} else if (cpumask_weight(cfg->nand_cpu_mask)) {
+		SWARMIO_ERROR("nand_worker_cpus requires enable_dedicated_nand_workers=1\n");
+		rftl_destroy(ftl);
+		kfree(ftl);
+		return -EINVAL;
+	}
+	if (options.dedicated_coordinator) {
+		if (cfg->coordinator_cpu < 0) {
+			SWARMIO_ERROR("enable_dedicated_coordinator requires coordinator_cpu\n");
+			rftl_destroy(ftl);
+			kfree(ftl);
+			return -EINVAL;
+		}
+	} else if (cfg->coordinator_cpu >= 0) {
+		SWARMIO_ERROR("coordinator_cpu requires enable_dedicated_coordinator=1\n");
+		rftl_destroy(ftl);
+		kfree(ftl);
+		return -EINVAL;
 	}
 	if (options.reserved && cfg->storage_start > cfg->cmd_buffer_start &&
 	    cfg->cmd_buffer_size < cfg->storage_start - cfg->cmd_buffer_start) {
@@ -433,9 +502,11 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   o->nand_command_ns, o->event_pool_entries, ftl_metadata_backend,
 		   o->parallel_channels, o->pool_backpressure, o->measure_runtime);
 	seq_printf(out, "event_engine=%s event_channel_assignment=static event_workers=%u "
+		   "event_workers_requested=%u "
 		   "enable_single_page_fastpath=%u enable_event_batch=%u event_batch_size=%u "
 		   "enable_pcie_batch=%u event_pcie_batch_size=%u event_profile=%u\n",
 		   o->channel_local ? "channel_local" : "global", o->worker_count,
+		   o->worker_count_requested,
 		   o->single_page_fastpath, o->event_batch, o->event_batch_size,
 		   o->pcie_batch, o->pcie_batch_size, o->profile_events);
 	seq_printf(out, "completion_mode=%s bulk_reclaim=%u lookup_ordered_append=%u "
@@ -456,6 +527,17 @@ static void show_events(struct seq_file *out, struct read_ftl *ftl)
 		   s.direct_commits, s.direct_requests, s.direct_entries,
 		   s.direct_owner_entries, s.direct_retries, s.direct_queue_full,
 		   s.direct_pending_fragments, s.direct_peak_queue);
+	seq_printf(out, "enable_dedicated_nand_workers=%u nand_workers=%u "
+		   "enable_dedicated_coordinator=%u coordinator_polls=%llu "
+		   "event_owner_threads=%u nand_threads=%u coordinator_threads=%u\n",
+		   o->dedicated_nand_workers, o->nand_workers,
+		   o->dedicated_coordinator, s.coordinator_polls,
+		   o->dedicated_nand_workers ? o->nand_workers : o->worker_count,
+		   o->dedicated_nand_workers ? o->nand_workers : 0,
+		   o->dedicated_coordinator ? 1 : 0);
+#ifdef __KERNEL__
+	swarmio_show_role_cpus(out);
+#endif
 	if (o->channel_local) {
 		u32 ch;
 

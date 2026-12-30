@@ -53,6 +53,9 @@ int swarmio_pause_io(struct nvme_vdev *vdev)
 	unsigned int expected = vdev->num_service_units_initialized +
 				vdev->num_workers_initialized - 1;
 	unsigned long timeout = msecs_to_jiffies(SWARMIO_STOP_TIMEOUT_MS);
+	expected += vdev->num_nand_workers_initialized;
+	if (vdev->coordinator_task)
+		expected++;
 
 #ifdef CONFIG_SWARMIO_COMMIT
 	expected += vdev->num_committers_initialized;
@@ -768,7 +771,11 @@ int swarmio_dispatcher_init(struct nvme_vdev *vdev)
 #else
 		j = i * (1 + num_workers_per_service_unit);
 #endif
-		dispatcher->cpu_id = cpumask_nth(j, vdev->config.cpu_mask);
+		if (cpumask_weight(vdev->config.dispatcher_cpu_mask))
+			dispatcher->cpu_id = cpumask_nth(
+				i, vdev->config.dispatcher_cpu_mask);
+		else
+			dispatcher->cpu_id = cpumask_nth(j, vdev->config.cpu_mask);
 
 		if (!vdev->ns[0].ftl) {
 			dispatcher->timing_workspace =

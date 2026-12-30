@@ -112,6 +112,9 @@ parse_config() {
                 local_accounting|generation_fast_poll|pcie_cross_ready_batch|\
                 enable_owner_lookup_flush|\
                 enable_direct_channel_dispatch|\
+                enable_dedicated_nand_workers|nand_workers|\
+                enable_dedicated_coordinator|\
+                dispatcher_cpus|dma_worker_cpus|nand_worker_cpus|coordinator_cpu|\
                 enable_dram_cache|dram_cache_capacity_mb|dram_cache_line_bytes|\
                 dram_cache_ways|dram_cache_policy|dram_cache_fill_policy|\
                 dram_cache_hit_ns|enable_dram_fill_merge|enable_l2p_cache|\

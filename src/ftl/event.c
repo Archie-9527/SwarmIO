@@ -435,6 +435,8 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 				       o->pcie_cross_ready_batch ||
 				       o->owner_lookup_flush ||
 				       o->direct_channel_dispatch ||
+				       o->dedicated_nand_workers ||
+				       o->dedicated_coordinator || o->nand_workers ||
 				       o->completion_mode != RFTL_COMPLETION_SHARED_SORT ?
 			       -EINVAL :
 			       0;
@@ -457,6 +459,18 @@ int rftl_event_init(struct read_ftl *f, const struct rftl_options *o, u64 start,
 	     !o->event_driven || !o->dispatcher_count ||
 	     o->dispatcher_count > 64))
 		return -EINVAL;
+	if ((o->dedicated_nand_workers || o->dedicated_coordinator ||
+	     o->nand_workers) && !o->channel_local)
+		return -EINVAL;
+	if (o->dedicated_nand_workers) {
+		u32 limit = f->g.num_channels < 64 ? f->g.num_channels : 64;
+
+		if (!o->nand_workers || o->nand_workers > limit ||
+		    o->worker_count != o->nand_workers)
+			return -EINVAL;
+	} else if (o->nand_workers) {
+		return -EINVAL;
+	}
 	if (o->direct_channel_dispatch &&
 	    (RFTL_MAX_IO / RFTL_SECTOR + f->g.logical_page_bytes / RFTL_SECTOR - 1) /
 			    (f->g.logical_page_bytes / RFTL_SECTOR) +
@@ -2797,7 +2811,8 @@ static void local_worker_participate(struct read_ftl *f, u64 now, u32 worker, u3
 	(void)now;
 }
 
-static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
+static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker,
+				     bool participate)
 {
 	struct rftl_engine *e = f->engine;
 	u64 wait_start, start = e->o.measure_runtime ? ktime_get_ns() : 0;
@@ -2820,7 +2835,8 @@ static void local_coordinator_window(struct read_ftl *f, u64 now, u32 worker)
 	smp_store_release(&e->window_active, true);
 	spin_unlock(&e->local_lock);
 	spin_unlock(&e->clock_lock);
-	local_worker_participate(f, now, worker, generation);
+	if (participate)
+		local_worker_participate(f, now, worker, generation);
 
 	wait_start = profile_start(e);
 	for (;;) {
@@ -2942,17 +2958,29 @@ void rftl_poll(struct read_ftl *f, u64 now)
 	spin_unlock(&e->clock_lock);
 }
 
-void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
+static void local_poll_owner(struct read_ftl *f, u64 now, u32 worker)
 {
 	struct rftl_engine *e = f->engine;
 
-	if (!e->o.channel_local) {
-		rftl_poll(f, now);
+	WRITE_ONCE(e->worker_polls[worker], e->worker_polls[worker] + 1);
+	/* With an independent coordinator, owners never open or close a
+	 * window. They only publish their generation for an active one. */
+	if (e->o.dedicated_coordinator) {
+		u32 generation;
+		bool active, done;
+
+		spin_lock(&e->local_lock);
+		generation = e->window_generation;
+		active = e->window_active;
+		done = active &&
+		       smp_load_acquire(&e->worker_generation[worker]) == generation;
+		spin_unlock(&e->local_lock);
+		if (active && !done)
+			local_worker_participate(f, now, worker, generation);
+		else if (unlikely(e->o.profile_events))
+			__atomic_add_fetch(&e->stats.poll_idle, 1, __ATOMIC_RELAXED);
 		return;
 	}
-	if (worker >= e->o.worker_count || !workers)
-		return;
-	WRITE_ONCE(e->worker_polls[worker], e->worker_polls[worker] + 1);
 	if (e->o.worker_count == 1) {
 		if (READ_ONCE(e->quiescing))
 			return;
@@ -3025,7 +3053,7 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 			if (unlikely(e->o.profile_events))
 				__atomic_add_fetch(&e->stats.poll_claim, 1,
 						   __ATOMIC_RELAXED);
-			local_coordinator_window(f, now, worker);
+			local_coordinator_window(f, now, worker, true);
 			return;
 		}
 		/* Another worker owns the window. Publish the generation it closed
@@ -3046,4 +3074,72 @@ void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
 		}
 		return;
 	}
+}
+
+void rftl_poll_worker(struct read_ftl *f, u64 now, u32 worker, u32 workers)
+{
+	struct rftl_engine *e = f->engine;
+
+	if (!e->o.channel_local) {
+		rftl_poll(f, now);
+		return;
+	}
+	/* DMA Workers stop owning the timing engine when independent NAND
+	 * owners are enabled. Dedicated N threads use the path below. */
+	if (e->o.dedicated_nand_workers)
+		return;
+	if (worker >= e->o.worker_count || !workers)
+		return;
+	local_poll_owner(f, now, worker);
+}
+
+void rftl_nand_poll_worker(struct read_ftl *f, u64 now, u32 owner, u32 owners)
+{
+	struct rftl_engine *e = f->engine;
+
+	if (!e->o.channel_local || !e->o.dedicated_nand_workers)
+		return;
+	if (!owners || owners != e->o.nand_workers ||
+	    owner >= e->o.worker_count)
+		return;
+	local_poll_owner(f, now, owner);
+}
+
+void rftl_coordinator_poll(struct read_ftl *f, u64 now)
+{
+	struct rftl_engine *e = f->engine;
+	bool claim = false;
+
+	if (!e->o.channel_local || !e->o.dedicated_coordinator)
+		return;
+	spin_lock(&e->local_lock);
+	if (!e->window_active && !e->local_coordinating &&
+	    !READ_ONCE(e->quiescing) &&
+	    (READ_ONCE(e->incoming) || local_any_due(f, now))) {
+		smp_store_release(&e->local_coordinating, true);
+		claim = true;
+	}
+	spin_unlock(&e->local_lock);
+	if (!claim)
+		return;
+	__atomic_add_fetch(&e->stats.coordinator_polls, 1, __ATOMIC_RELAXED);
+	local_coordinator_window(f, now, 0, false);
+}
+
+bool rftl_event_uses_dedicated_nand(const struct read_ftl *f)
+{
+	return f && f->engine && f->engine->o.channel_local &&
+	       f->engine->o.dedicated_nand_workers;
+}
+
+bool rftl_event_uses_dedicated_coordinator(const struct read_ftl *f)
+{
+	return f && f->engine && f->engine->o.channel_local &&
+	       f->engine->o.dedicated_coordinator;
+}
+
+u32 rftl_event_nand_workers(const struct read_ftl *f)
+{
+	return f && f->engine && f->engine->o.dedicated_nand_workers ?
+		       f->engine->o.nand_workers : 0;
 }
